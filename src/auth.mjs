@@ -10,6 +10,7 @@ import { errorResponse, isSignInError } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
 import { apiIdOf } from "./models.mjs"
+import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, waitForTask } from "./media.mjs"
 
 async function verifyCookie(cookies, { signal } = {}) {
@@ -183,6 +184,29 @@ async function handleVideo(credential, init) {
   return mediaResult(status.works, { cost: status.costPoint })
 }
 
+function jsonFromPayload(chunks, model) {
+  return new Response(JSON.stringify(aggregateChat(chunks, { model })), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  })
+}
+
+function sseFromPayload(chunks, model) {
+  const payload = aggregateChat(chunks, { model })
+  const message = payload.choices[0]?.message ?? {}
+  const chunk = {
+    ...payload,
+    object: "chat.completion.chunk",
+    choices: [{
+      index: 0,
+      delta: { role: "assistant", content: message.content ?? "", ...(message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}) },
+      finish_reason: payload.choices[0]?.finish_reason ?? "stop",
+    }],
+  }
+  const body = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+}
+
 export function loaderHook() {
   return async (getAuth) => {
     const credential = readCredential(await getAuth())
@@ -206,14 +230,17 @@ export function loaderHook() {
             headers.set("x-xsrf-token", credential.csrf)
           }
           let requestBody = init?.body
+          let parsedBody = null
           if (typeof requestBody === "string" || requestBody instanceof Uint8Array) {
             try {
               const text = typeof requestBody === "string" ? requestBody : new TextDecoder().decode(requestBody)
-              const parsed = JSON.parse(text)
-              if (parsed?.model) parsed.model = apiIdOf(String(parsed.model))
-              requestBody = JSON.stringify(parsed)
+              parsedBody = JSON.parse(text)
+              if (parsedBody?.model) parsedBody.model = apiIdOf(String(parsedBody.model))
+              requestBody = JSON.stringify(parsedBody)
             } catch {}
           }
+          const wantStream = parsedBody?.stream !== false
+          if (wantStream) headers.set("accept", "text/event-stream")
           const response = await fetch(`${AGENT_BASE}/chat/completions`, {
             method: "POST",
             headers,
@@ -223,7 +250,25 @@ export function loaderHook() {
           if (response.status === 401) {
             return new Response(JSON.stringify({ error: { type: "authentication_error", code: "sign_in_required", message: "堆友登录已失效，请在 magpie 里重新登录。" } }), { status: 401, headers: { "content-type": "application/json" } })
           }
-          return response
+          // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
+          // 流式请求要过滤掉开头的 event:meta 事件，宿主才能解析。
+          const ctype = String(response.headers.get("content-type") ?? "")
+          if (!wantStream) {
+            const text = await response.text()
+            const payload = readChatPayload(text)
+            if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
+            return jsonFromPayload(payload, parsedBody?.model)
+          }
+          if (!/text\/event-stream/i.test(ctype)) {
+            const text = await response.text()
+            const payload = readChatPayload(text)
+            if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
+            return sseFromPayload(payload, parsedBody?.model)
+          }
+          return new Response(filterSseStream(response.body), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+          })
         } catch (error) {
           if (isSignInError(error)) {
             return new Response(JSON.stringify({ error: { type: "authentication_error", code: "sign_in_required", message: String(error.message) } }), { status: 401, headers: { "content-type": "application/json" } })
