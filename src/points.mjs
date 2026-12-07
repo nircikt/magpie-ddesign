@@ -1,0 +1,138 @@
+// 堆豆 / 任务 / 签到。接口都是站点自己页面在用的那几个：
+//   GET  /api/point/getPoint               余额
+//   GET  /api/point/queryPointTaskNew      任务（含"每日登录"）
+//   POST /api/point/finishTask             领奖 { actionType }
+//   POST /api/point/listPointRecord        堆豆流水
+//   GET  /api/point/getExpiringBalance     即将过期
+//   GET  /api/point/getPointRecentPoint    最近一笔（签到送 80 的那笔）
+//
+// finishTask 是幂等的：已经领过的任务返回 { givePoint:false, pointCount:N }。
+// 所以"全部领取"可以放心重复点。
+
+import { API, DAILY_CHECKIN_ACTION } from "./context.mjs"
+import { request, DesignError } from "./http.mjs"
+
+export function normalizeTask(task) {
+  return {
+    actionType: String(task?.code ?? task?.actionType ?? ""),
+    name: String(task?.name ?? ""),
+    taskType: String(task?.taskType ?? ""),
+    reward: Number(task?.rewardCount ?? task?.reward ?? 0),
+    totalTimes: task?.totalTimes ?? null,
+    finishedTimes: task?.finishedTimes ?? null,
+    state: String(task?.state ?? ""),
+    finished: String(task?.state ?? "") === "FINISHED",
+  }
+}
+
+export async function readTasks(credential, { signal } = {}) {
+  const list = await request(credential, API.tasks, { signal })
+  return (Array.isArray(list) ? list : []).map(normalizeTask)
+}
+
+export function findDailyTask(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).find((task) => task.actionType === DAILY_CHECKIN_ACTION) ?? null
+}
+
+/** 领一个任务。givePoint=true 才算真的发了；false 是今天已领或条件未达成。 */
+export async function claimTask(credential, actionType, { signal } = {}) {
+  const result = await request(credential, API.finishTask, { method: "POST", body: { actionType }, signal })
+  return {
+    actionType,
+    granted: result?.givePoint === true,
+    pointCount: Number(result?.pointCount ?? 0) || 0,
+  }
+}
+
+/**
+ * 每日签到：先看任务状态，已完成直接返回 already，避免无意义的 POST。
+ * 站点把签到做成任务 EVERYDAY_LOGIN，领到就是 80 堆豆。
+ */
+export async function claimDaily(credential, { signal } = {}) {
+  const tasks = await readTasks(credential, { signal }).catch((error) => {
+    if (error instanceof DesignError) throw error
+    throw error
+  })
+  const task = findDailyTask(tasks)
+  if (!task) return { state: "missing", tasks, credit: 0 }
+  if (task.finished) return { state: "already", task, tasks, credit: 0 }
+  const claimed = await claimTask(credential, DAILY_CHECKIN_ACTION, { signal })
+  return { state: claimed.granted ? "claimed" : "not_granted", task, tasks, credit: claimed.pointCount }
+}
+
+/**
+ * 领取全部可领任务：每日登录 + 所有未完成的基础任务。
+ * 问卷/体验/认证类任务没做过时，服务端给 givePoint=false，不会多拿。
+ */
+export async function claimAll(credential, { signal, tasks } = {}) {
+  const list = tasks ?? (await readTasks(credential, { signal }))
+  const granted = []
+  let credit = 0
+  const daily = findDailyTask(list)
+  if (daily && !daily.finished) {
+    const result = await claimTask(credential, DAILY_CHECKIN_ACTION, { signal })
+    if (result.granted) {
+      credit += result.pointCount
+      granted.push("每日登录")
+    }
+  }
+  for (const task of list) {
+    if (!task.actionType || task.actionType === DAILY_CHECKIN_ACTION) continue
+    if (task.finished || task.taskType === "EVERYDAY") continue
+    try {
+      const result = await claimTask(credential, task.actionType, { signal })
+      if (result.granted) {
+        credit += result.pointCount
+        granted.push(task.name || task.actionType)
+      }
+    } catch {
+      // 单个任务失败不打断整轮，下一次再试
+    }
+  }
+  return { granted, credit }
+}
+
+export async function readBalance(credential, { signal } = {}) {
+  const balance = await request(credential, API.point, { signal })
+  return {
+    amount: Number(balance?.amount ?? 0) || 0,
+    coinAmount: Number(balance?.coinAmount ?? 0) || 0,
+    pointAccountId: balance?.pointAccountId ?? null,
+    userId: balance?.userId ?? null,
+    teamId: String(balance?.teamId ?? ""),
+  }
+}
+
+export async function readExpiring(credential, { signal } = {}) {
+  const data = await request(credential, API.expiring, { signal })
+  return {
+    pointCount: data?.pointCount === null || data?.pointCount === undefined ? null : Number(data.pointCount),
+    coinCount: data?.coinCount === null || data?.coinCount === undefined ? null : Number(data.coinCount),
+  }
+}
+
+export async function readRecent(credential, { signal } = {}) {
+  const data = await request(credential, API.recentPoint, { signal })
+  return {
+    pointCount: data?.pointCount == null ? null : Number(data.pointCount),
+    pointExpireDate: data?.pointExpireDate ?? null,
+    coinCount: data?.coinCount == null ? null : Number(data.coinCount),
+    coinExpireDate: data?.coinExpireDate ?? null,
+  }
+}
+
+export async function readRecords(credential, { pageNo = 1, pageSize = 20, signal } = {}) {
+  const data = await request(credential, API.records, { method: "POST", body: { pageNo, pageSize }, signal })
+  const list = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
+  return list.map((item) => ({
+    count: Number(item?.count ?? 0) || 0,
+    actionType: String(item?.actionType ?? ""),
+    desc: String(item?.actionTypeDesc ?? ""),
+    createdAt: item?.gmtCreate ?? null,
+    expiresAt: item?.gmtExpiredlid ?? null,
+  }))
+}
+
+export async function readUser(credential, { signal } = {}) {
+  return request(credential, API.user, { signal })
+}

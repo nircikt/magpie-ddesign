@@ -1,0 +1,69 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { clarityOf, normalizeTask, parseSize, ratioOf, resolveImageSize } from "../src/media.mjs"
+
+test("parseSize 支持 x / * / X，非法值返回空对象", () => {
+  assert.deepEqual(parseSize("1024x1024"), { width: 1024, height: 1024 })
+  assert.deepEqual(parseSize("1376*768"), { width: 1376, height: 768 })
+  assert.deepEqual(parseSize("768X1360"), { width: 768, height: 1360 })
+  assert.deepEqual(parseSize("auto"), {})
+  assert.deepEqual(parseSize(undefined), {})
+})
+
+test("ratioOf 把宽高还原成站点的比例名", () => {
+  assert.equal(ratioOf({ width: 1024, height: 1024 }), "1_1")
+  assert.equal(ratioOf({ width: 1376, height: 768 }), "16_9")
+  assert.equal(ratioOf({ width: 896, height: 1200 }), "3_4")
+  assert.equal(ratioOf({ width: 0, height: 0 }), null)
+})
+
+test("clarityOf 按长边判断 1K/2K/4K", () => {
+  assert.equal(clarityOf({ width: 1024, height: 1024 }), "1K")
+  assert.equal(clarityOf({ width: 2048, height: 2048 }), "2K")
+  assert.equal(clarityOf({ width: 4096, height: 4096 }), "4K")
+})
+
+test("resolveImageSize 读站点 whConfig", () => {
+  const model = {
+    modelConstraints: [{
+      imageGenConstraint: {
+        extra: {
+          whConfig: {
+            text: { "1K": { "1_1": { width: 1024, height: 1024 }, "16_9": { width: 1376, height: 768 } } },
+            image: { "1K": { "1_1": { width: 1024, height: 1024 } } },
+          },
+        },
+      },
+    }],
+  }
+  assert.deepEqual(resolveImageSize(model, { clarity: "1K", ratio: "1_1" }), { width: 1024, height: 1024 })
+  assert.deepEqual(resolveImageSize(model, { clarity: "1K", ratio: "16_9" }), { width: 1376, height: 768 })
+  assert.equal(resolveImageSize(model, { clarity: "4K", ratio: "1_1" }), null)
+  assert.equal(resolveImageSize({}, { clarity: "1K", ratio: "1_1" }), null)
+})
+
+test("normalizeTask 把生成结果整理成 url 列表", () => {
+  const task = normalizeTask({
+    publicId: "p1",
+    state: "FINISHED",
+    status: "SUCCEED",
+    costPoint: 10,
+    worksItems: [
+      { fileWaterId: "abc", width: 1024, height: 1024 },
+      { fileWaterId: "https://cdn.example/x.png" },
+      { fileWaterId: null },
+    ],
+  })
+  assert.equal(task.done, true)
+  assert.equal(task.failed, false)
+  assert.equal(task.works.length, 2)
+  assert.match(task.works[0].url, /api\/asset\/preview\?key=abc/)
+  assert.equal(task.works[1].url, "https://cdn.example/x.png")
+})
+
+test("normalizeTask 识别失败任务", () => {
+  const task = normalizeTask({ publicId: "p2", state: "FAILED", status: "FAIL" })
+  assert.equal(task.failed, true)
+  assert.equal(task.done, false)
+})

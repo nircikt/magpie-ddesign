@@ -1,0 +1,121 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance } from "../src/points.mjs"
+
+const credential = { cookie: "sid=test", csrf: "csrf-test" }
+
+function mockFetch(handler) {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const entry = { url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null }
+    calls.push(entry)
+    const payload = handler(entry)
+    return {
+      ok: payload.ok ?? true,
+      status: payload.status ?? 200,
+      text: async () => JSON.stringify(payload.body),
+    }
+  }
+  return { calls, restore: () => { globalThis.fetch = original } }
+}
+
+function tasksPayload(list) {
+  return { success: true, code: null, data: list }
+}
+
+test("readTasks 把站点的 code/state 归一化", async () => {
+  const mock = mockFetch(() => ({ body: tasksPayload([
+    { code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "FINISHED" },
+    { code: "FILL_IN_QUESTIONNAIRE", name: "填写问卷", taskType: "BASIC", rewardCount: 50, state: "UNFINISHED" },
+  ]) }))
+  try {
+    const tasks = await readTasks(credential)
+    assert.equal(tasks.length, 2)
+    assert.equal(tasks[0].actionType, "EVERYDAY_LOGIN")
+    assert.equal(tasks[0].finished, true)
+    assert.equal(tasks[1].reward, 50)
+  } finally { mock.restore() }
+})
+
+test("claimTask 只有 givePoint=true 才算发放", async () => {
+  const mock = mockFetch(() => ({ body: { success: true, data: { givePoint: false, pointCount: 80 } } }))
+  try {
+    const result = await claimTask(credential, "EVERYDAY_LOGIN")
+    assert.equal(result.granted, false)
+    assert.equal(result.pointCount, 80)
+    assert.equal(mock.calls[0].url.endsWith("/api/point/finishTask"), true)
+    assert.deepEqual(mock.calls[0].body, { actionType: "EVERYDAY_LOGIN" })
+  } finally { mock.restore() }
+})
+
+test("claimDaily 已签到时不再 POST", async () => {
+  const mock = mockFetch(() => ({ body: tasksPayload([{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "FINISHED" }]) }))
+  try {
+    const daily = await claimDaily(credential)
+    assert.equal(daily.state, "already")
+    assert.equal(mock.calls.length, 1)
+  } finally { mock.restore() }
+})
+
+test("claimDaily 未签到时领一次，记 80 堆豆", async () => {
+  const mock = mockFetch((call) => {
+    if (call.url.endsWith("/finishTask")) return { body: { success: true, data: { givePoint: true, pointCount: 80 } } }
+    return { body: tasksPayload([{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }]) }
+  })
+  try {
+    const daily = await claimDaily(credential)
+    assert.equal(daily.state, "claimed")
+    assert.equal(daily.credit, 80)
+  } finally { mock.restore() }
+})
+
+test("claimAll 跳过每日任务与已完成任务，只领可领的", async () => {
+  const mock = mockFetch((call) => {
+    if (call.url.endsWith("/finishTask")) {
+      const action = call.body.actionType
+      return { body: { success: true, data: { givePoint: action === "AGENT_EXPERIENCE", pointCount: 300 } } }
+    }
+    return { body: tasksPayload([
+      { code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "FINISHED" },
+      { code: "AGENT_EXPERIENCE", name: "Agent体验奖励", taskType: "BASIC", rewardCount: 300, state: "UNFINISHED" },
+      { code: "REGISTER_USER", name: "首次登录", taskType: "BASIC", rewardCount: 50, state: "FINISHED" },
+    ]) }
+  })
+  try {
+    const result = await claimAll(credential)
+    assert.deepEqual(result.granted, ["Agent体验奖励"])
+    assert.equal(result.credit, 300)
+    assert.equal(mock.calls.length, 2)
+  } finally { mock.restore() }
+})
+
+test("单个任务失败不打断整轮", async () => {
+  const mock = mockFetch((call) => {
+    if (call.body?.actionType === "BAD") return { ok: false, status: 500, body: { success: true, data: {} } }
+    return { body: { success: true, data: { givePoint: true, pointCount: 10 } } }
+  })
+  try {
+    const result = await claimAll(credential, { tasks: [
+      { actionType: "BAD", name: "坏任务", taskType: "BASIC", finished: false },
+      { actionType: "GOOD", name: "好任务", taskType: "BASIC", finished: false },
+    ] })
+    assert.deepEqual(result.granted, ["好任务"])
+    assert.equal(result.credit, 10)
+  } finally { mock.restore() }
+})
+
+test("readBalance / readRecords 读真实形状", async () => {
+  const mock = mockFetch((call) => {
+    if (call.url.endsWith("/getPoint")) return { body: { success: true, data: { amount: 200, coinAmount: 0, teamId: "DUIYOU" } } }
+    return { body: { success: true, data: { list: [{ count: 80, actionType: "EVERYDAY_LOGIN", actionTypeDesc: "每日登录", gmtCreate: "2026-12-07T03:50:00.000+00:00" }] } } }
+  })
+  try {
+    const balance = await readBalance(credential)
+    assert.equal(balance.amount, 200)
+    assert.equal(balance.teamId, "DUIYOU")
+    const records = await readRecords(credential)
+    assert.equal(records[0].desc, "每日登录")
+  } finally { mock.restore() }
+})
