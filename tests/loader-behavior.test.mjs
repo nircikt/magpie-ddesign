@@ -181,6 +181,49 @@ test("未知模型直接 404，不打上游", async () => {
   }
 })
 
+test("checkinHook 没真发豆时回报 ineligible，不虚报 done", async () => {
+  const plugin = await DDesignPlugin()
+  let finishCalls = 0
+  const stub = stubUpstream((url) => {
+    if (url.includes("queryPointTaskNew")) {
+      return jsonResponse(200, { success: true, data: [{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }] })
+    }
+    if (url.includes("finishTask")) {
+      finishCalls++
+      return jsonResponse(200, { success: true, data: { givePoint: false, pointCount: 80 } })
+    }
+    return jsonResponse(404, { success: false, message: "unexpected" })
+  })
+  try {
+    const result = await plugin.auth.checkin(getAuth)
+    assert.equal(result.outcome, "ineligible")
+    assert.equal(finishCalls, 1)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("action 支持 checkin / quota 别名（宿主可能按固定 id 调）", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream((url) => {
+    if (url.includes("queryPointTaskNew")) {
+      return jsonResponse(200, { success: true, data: [{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }] })
+    }
+    if (url.includes("finishTask")) return jsonResponse(200, { success: true, data: { givePoint: true, pointCount: 80 } })
+    if (url.includes("getPoint")) return jsonResponse(200, { success: true, data: { amount: 100, teamId: "" } })
+    if (url.includes("getExpiring")) return jsonResponse(200, { success: true, data: { pointCount: null, coinCount: null } })
+    return jsonResponse(404, { success: false, message: "unexpected" })
+  })
+  try {
+    const action = await plugin.auth.action(getAuth, {}, { id: "checkin" })
+    assert.match(action.message, /80/)
+    const quota = await plugin.auth.action(getAuth, {}, { id: "quota" })
+    assert.match(quota.message, /100/)
+  } finally {
+    stub.restore()
+  }
+})
+
 test("fillSseStream 丢 meta 但保留 error 事件（黑名单而不是白名单）", async () => {
   const stream = new Response('event: meta\ndata: {"traceId":"t"}\n\nevent: error\ndata: {"error":{"message":"boom"}}\n\n', {
     status: 200,

@@ -57,6 +57,9 @@ export async function claimDaily(credential, { signal } = {}) {
   if (!task) return { state: "missing", tasks, credit: 0 }
   if (task.finished) return { state: "already", task, tasks, credit: 0 }
   const claimed = await claimTask(credential, DAILY_CHECKIN_ACTION, { signal })
+  // 这次已经试过了：无论站点有没有发豆，都把快照里这条标成已处理。
+  // 否则 checkinHook 接着跑 claimAll 会再 POST 一次同一个任务。
+  if (task) task.finished = true
   return { state: claimed.granted ? "claimed" : "not_granted", task, tasks, credit: claimed.pointCount }
 }
 

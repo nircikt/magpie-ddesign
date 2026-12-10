@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.0.4 — 2026-12-10
+
+第二轮全面自检（文档审计 + 运行时审计）后的补丁。先复现、再修、再回归。
+
+- **修 P0：签到零发放却上报 `outcome:"done"`**。上游 `givePoint:false` 时插件虚报签到完成，宿主按契约当天不再重试，用户白丢 80 堆豆。`not_granted` 现在单独返回 `ineligible` + 明确文案；只有真发放或已签到才报 `claimed` / `done`。
+- **修 P1：`claimDaily` + `claimAll` 重复 POST 每日签到**。领取后（无论是否真发豆）把快照里的每日任务标成已处理，同一次调用不再打第二遍 `finishTask`，文案也不会把「每日登录」算两次。
+- **修 P1：模型目录约束形同虚设**。图片模型的 `promptMax` / `uploadMax` / `uploadRequired`、视频模型的 `refImageMax` / `refVideoMax` 现在在出网前校验；视频分别统计图片/视频参考，不再用一个图片上限兜底。超限直接 400，不发必失败的单。
+- **补 P2：`action` 接受 `checkin` / `quota` 别名**，用量卡片新增独立「每日签到」按钮；宿主若按固定 id 调用不再报「未知操作」。
+- **文档校准**：免费视频模型补全为 7 组 / 14 个 id（`HappyWan Prime`、`HappyWan` 也在内）；视频端点写清插件 loader 的 `/videos/generations` 与宿主 `/v1/videos` 限制的区别；文本单价范围、`index.mjs` 模型数注释、`tests/` 用例数全部按代码实测改正。
+- **误报核查**：审计怀疑 `HappyHorse 1.1` 的 35 位 `publicId` 是假 id；带登录态直查站点模型目录确认 V2V / I2V 两条目录都真实返回 `532b5982430211f18f2e00163e00a7ab123`，保留不改。
+- **回归**：`node --test` 从 75 个用例增至 **80 个，80 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0；`magpie provider test ddesign` ✓ chat；原始 SSE 流正常；插件重载后网关 chat 200、未知模型 404。
+
 ## 1.0.3 — 2026-12-10
 
 3 份独立审计 + 运行时探针复现后的一轮 bug 修复。全部先复现、再修、再回归。
@@ -20,7 +32,7 @@
 - **素材上传**：裸 base64 增加完整性校验（`Buffer.from` 会静默忽略非法字符，解出半张图只会得到莫名其妙的失败）；OSS 直传支持取消；建单/确认不再重试（POST 重发会重复建单）。
 - **HTTP 层**：只有幂等的 GET / HEAD 才重试，预取消的 signal 立即短路。
 - **自检加强**：`scripts/check.mjs` 从 67 条加到 70 条，新增第 9 组「行为层」——真的跑一遍 `tests/`，形状对了但行为坏了也算发版失败。测试从 60 个加到 75 个，其中 14 个打桩 `fetch` 跑真实 loader（上游 500 / 403 / 401 / 200+业务错误 / 空正文 / 空内容 / meta-only SSE / 裸 JSON / SSE 过滤 / 错误帧 / 未知模型 / tool_calls 聚合）。
-- 文档改正：`/videos/generations` 不存在（404），端点应为 `/videos`；并如实写上「当前宿主 `/v1/videos` 只认内置视频供应商，插件注册的视频模型暂时发不出去」。
+- 文档改正：插件 loader 接 `/videos/generations`，宿主公开的 `/v1/videos/generations` 不存在（404），站点下单端点为 `/api/v1/aigc/records/integrateGenerateVideo`；并如实写上「当前宿主 `/v1/videos` 只认内置视频供应商，插件注册的视频模型暂不经该端点分发」。
 
 ## 1.0.2 — 2026-12-10
 

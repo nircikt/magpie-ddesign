@@ -1,7 +1,7 @@
 // magpie-ddesign —— 把堆友 D.DESIGN 接进 magpie。
 //
 // 这个文件只做装配：
-//   ① config          provider + 模型表（可用文本 12 个、图片 7 个、视频 30 个）
+//   ① config          provider + 模型表（可用文本 12 个、图片 7 个、视频 34 个：V2V 15 + I2V 19）
 //   ② auth.methods    浏览器登录 / 粘贴 Cookie 两条登录路
 //   ③ auth.loader     对话转发、图片与视频生成
 //   ④ auth.usage      堆豆、今日到期、任务进度、卡片按钮

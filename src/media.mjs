@@ -238,12 +238,30 @@ export function specOf(apiId, modelName) {
   return MEDIA_BY_API_ID.get(apiId) ?? null
 }
 
+/** 站点目录里的 promptMax / uploadMax 是硬上限，超了就是 400 + 白扣额度，提前挡掉。 */
+function checkedPrompt(spec, prompt) {
+  const text = String(prompt ?? "")
+  const max = Number(spec?.promptMax)
+  if (Number.isFinite(max) && max > 0 && text.length > max) {
+    throw new DesignError(`提示词最多 ${max} 字，收到 ${text.length} 字`, { code: "PROMPT_TOO_LONG", status: 400 })
+  }
+  return text
+}
+
 /**
  * 出图。refs 是已上传的站内 fileId（参考图/图生图），走 picFiles 字段。
  * 尺寸、比例、清晰度、张数都按该模型自己的 allowedValues 纠偏，避免请求非法值被上游拒。
  */
 export async function createImage(credential, { apiId, model, prompt, n = 1, size, ratio, clarity, refs = [], signal } = {}) {
   const spec = specOf(apiId, model)
+  const text = checkedPrompt(spec, prompt)
+  if (spec?.uploadRequired && refs.length === 0) {
+    throw new DesignError("这个图片模型必须传参考图（image / images）", { code: "MISSING_REFERENCE", status: 400 })
+  }
+  const imageCap = Number(spec?.uploadMax)
+  if (Number.isFinite(imageCap) && imageCap >= 0 && refs.length > imageCap) {
+    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${refs.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
   const groups = await mediaDirectory(credential, { signal }).catch(() => null)
   const modelMeta = groups ? findMediaModel(groups, apiId) : null
   const parsed = parseSize(size)
@@ -263,7 +281,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
   const body = {
     modelId: apiId,
     workType: "image",
-    prompts: String(prompt),
+    prompts: text,
     clarity: chosenClarity,
     ratio: chosenRatio,
     picNum: count,
@@ -287,8 +305,11 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
  * 生成视频。firstFrame/lastFrame 是站内 fileId；refs 是同组的参考图/参考视频 fileId。
  * videoGenerateType 按模型分组（I2V / V2V），无素材的纯文生视频省略该字段（站点默认 T2V）。
  */
-export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], firstFrame, lastFrame, signal } = {}) {
+export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], imageRefs, videoRefs, firstFrame, lastFrame, signal } = {}) {
   const spec = specOf(apiId, model)
+  const text = checkedPrompt(spec, prompt)
+  const imageList = Array.isArray(imageRefs) ? imageRefs : refs
+  const videoList = Array.isArray(videoRefs) ? videoRefs : []
   // I2V 模型没有首帧就是坏单：站点要么直接失败，要么白扣一次额度。
   if (spec?.group === "I2V" && !firstFrame) {
     throw new DesignError("这个模型要先传首帧图（image / first_frame_image）", { code: "MISSING_FIRST_FRAME", status: 400 })
@@ -296,9 +317,13 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
   if (lastFrame && !firstFrame) throw new DesignError("尾帧必须和首帧一起传", { code: "MISSING_FIRST_FRAME", status: 400 })
   if (firstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
   if (lastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
-  const refCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
-  if (refs.length > refCap) {
-    throw new DesignError(`这个模型最多带 ${refCap} 张参考图，收到 ${refs.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  const imageCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
+  const videoCap = Number.isFinite(spec?.refVideoMax) ? spec.refVideoMax : 4
+  if (imageList.length > imageCap) {
+    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${imageList.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  if (videoList.length > videoCap) {
+    throw new DesignError(`这个模型最多带 ${videoCap} 个参考视频，收到 ${videoList.length} 个`, { code: "TOO_MANY_REFERENCES", status: 400 })
   }
   const parsed = parseSize(size)
   const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "16_9")
@@ -307,7 +332,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
   const body = {
     modelId: apiId,
     workType: "video",
-    prompt: String(prompt),
+    prompt: text,
     clarity: chosenClarity,
     duration: chosenDuration,
     ratio: chosenRatio,
@@ -317,7 +342,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
   }
   const picFiles = []
   if (firstFrame) picFiles.push({ fileId: firstFrame })
-  for (const fileId of refs) picFiles.push({ fileId })
+  for (const fileId of [...imageList, ...videoList]) picFiles.push({ fileId })
   if (picFiles.length) body.picFiles = picFiles
   if (lastFrame) body.lastFrameFiles = [{ fileId: lastFrame }]
   // 表外模型不猜分组：猜错就是发一张必失败的单。

@@ -139,3 +139,29 @@ test("I2V 模型没给首帧时直接报 MISSING_FIRST_FRAME，不发坏单", as
     stub.restore()
   }
 })
+
+test("createImage 按 uploadMax / promptMax 拦住超上限请求", async () => {
+  const target = MEDIA_MODELS.find((item) => /自由灵感模版/.test(item.name))
+  assert.equal(target.uploadMax, 1)
+  await assert.rejects(
+    () => createImage(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "猫", refs: ["a", "b"] }),
+    (error) => error.code === "TOO_MANY_REFERENCES",
+  )
+  await assert.rejects(
+    () => createImage(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "长".repeat(target.promptMax + 1) }),
+    (error) => error.code === "PROMPT_TOO_LONG",
+  )
+})
+
+test("createVideo 分别按图片/视频参考上限拦住超上限请求", async () => {
+  const target = MEDIA_MODELS.find((item) => /可灵3\.0 Omni/.test(item.name) && item.group === "V2V")
+  assert.equal(target.refVideoMax, 1)
+  await assert.rejects(
+    () => createVideo(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "猫", refs: [], imageRefs: ["i"], videoRefs: ["v1", "v2"] }),
+    (error) => error.code === "TOO_MANY_REFERENCES" && /参考视频/.test(error.message),
+  )
+  await assert.rejects(
+    () => createVideo(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "长".repeat(target.promptMax + 1), refs: [] }),
+    (error) => error.code === "PROMPT_TOO_LONG",
+  )
+})

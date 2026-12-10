@@ -142,6 +142,7 @@ export function usageHook() {
         signIn: "kept",
         windows,
         actions: [
+          { id: "checkin", label: "每日签到（80 堆豆）" },
           { id: "claim-all", label: "领取任务与签到奖励" },
           { id: "activity", label: "打开活动页" },
           { id: "refresh", label: "刷新堆豆" },
@@ -302,14 +303,14 @@ async function handleVideo(credential, init) {
   const firstFromFiles = fileSources.length ? fileSources[0] : null
   const firstSource = firstMedia(body.first_frame_image, body.image, body.image_url, images[0], firstFromFiles)
   const lastSource = firstMedia(body.last_frame_image, body.last_frame_url)
-  const rest = [
-    ...images.filter((item) => item !== firstSource),
-    ...videos,
-    ...fileSources.slice(firstFromFiles ? 1 : 0),
-  ]
+  const imageRest = images.filter((item) => item !== firstSource)
+  const fileRest = fileSources.slice(firstFromFiles ? 1 : 0)
   const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal }) : []
   const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal }) : []
-  const refs = rest.length ? await uploadAssets(credential, rest, { prefix: "ref", signal: init?.signal }) : []
+  const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal }) : []
+  const videoUploads = videos.length ? await uploadAssets(credential, videos, { prefix: "ref-video", signal: init?.signal }) : []
+  const imageRefs = imageUploads.map((item) => item.fileId)
+  const videoRefs = videoUploads.map((item) => item.fileId)
   const task = await createVideo(credential, {
     apiId,
     model: String(body.model ?? ""),
@@ -318,13 +319,15 @@ async function handleVideo(credential, init) {
     size: body.size,
     ratio: body.ratio,
     clarity: body.clarity,
-    refs: refs.map((item) => item.fileId),
+    refs: [...imageRefs, ...videoRefs],
+    imageRefs,
+    videoRefs,
     firstFrame: first?.fileId,
     lastFrame: last?.fileId,
     signal: init?.signal,
   })
   const status = await waitForTask(credential, task.publicId, { intervalMs: 3000, timeoutMs: 900000, signal: init?.signal })
-  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: refs.length + (first ? 1 : 0) + (last ? 1 : 0) })
+  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: imageRefs.length + videoRefs.length + (first ? 1 : 0) + (last ? 1 : 0) })
 }
 
 /** 从一堆候选里取第一个真正有内容的素材：空字符串、空数组、`{}` 都算没有。 */
@@ -561,7 +564,18 @@ export function actionHook() {
     const credential = readCredential(await getAuth())
     if (!credential.cookie) return { message: "未登录堆友，请先登录" }
     if (id === "activity") return { message: "活动页已打开", url: ACTIVITY_URL }
-    if (id === "refresh") {
+    if (id === "checkin") {
+      try {
+        const daily = await claimDaily(credential, { signal })
+        if (daily.state === "claimed") return { message: `签到成功 +${daily.credit} 堆豆` }
+        if (daily.state === "already") return { message: "今天已经签到" }
+        if (daily.state === "missing") return { message: "当前没有签到活动" }
+        return { message: "签到任务当前不满足领取条件，可能需要先完成站内验证或前置任务" }
+      } catch (error) {
+        return { message: `签到失败：${String(error?.message ?? error)}` }
+      }
+    }
+    if (id === "refresh" || id === "quota") {
       try {
         const [balance, expiring] = await Promise.all([readBalance(credential, { signal }), readExpiring(credential, { signal }).catch(() => null)])
         const due = expiring?.pointCount ? `，${expiring.pointCount} 个今天到期` : ""
@@ -608,7 +622,8 @@ export function checkinHook() {
       credit += rest.credit
       names.push(...rest.granted)
       if (names.length) return { outcome: "claimed", credit, message: `已领取：${names.join("、")} +${credit} 堆豆` }
-      return { outcome: "done", message: "暂无可领取的任务" }
+      // 签到没真发豆就别报 done：宿主会据此当天不再重试，用户白丢 80 堆豆。
+      return { outcome: "ineligible", message: "签到任务当前不满足领取条件，可能需要先完成站内验证或前置任务" }
     } catch (error) {
       if (isSignInError(error)) return { outcome: "failed", message: "堆友登录已失效，请重新登录" }
       return { outcome: "failed", message: String(error?.message ?? error) }

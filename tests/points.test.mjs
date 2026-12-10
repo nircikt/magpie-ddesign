@@ -91,6 +91,24 @@ test("claimAll 跳过每日任务与已完成任务，只领可领的", async ()
   } finally { mock.restore() }
 })
 
+test("claimAll 复用 claimDaily 的 tasks 时不重复领取每日签到", async () => {
+  const claims = []
+  const mock = mockFetch((call) => {
+    if (call.url.endsWith("/finishTask")) {
+      claims.push(call.body.actionType)
+      return { body: { success: true, data: { givePoint: true, pointCount: 80 } } }
+    }
+    return { body: tasksPayload([{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }]) }
+  })
+  try {
+    const daily = await claimDaily(credential)
+    const rest = await claimAll(credential, { tasks: daily.tasks })
+    assert.equal(daily.state, "claimed")
+    assert.deepEqual(rest.granted, [])
+    assert.deepEqual(claims, ["EVERYDAY_LOGIN"])
+  } finally { mock.restore() }
+})
+
 test("单个任务失败不打断整轮", async () => {
   const mock = mockFetch((call) => {
     if (call.body?.actionType === "BAD") return { ok: false, status: 500, body: { success: true, data: {} } }
