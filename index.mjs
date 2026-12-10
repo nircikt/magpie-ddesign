@@ -19,19 +19,24 @@ import { providerManifest } from "./src/manifest.mjs"
 const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 const provider = providerManifest(PROVIDER)
 
-export const DDesignPlugin = async () => ({
-  config: configHook(),
-  auth: {
-    provider: PROVIDER,
-    icon: manifest.magpie.icon,
-    ...(provider.maxConcurrency ? { maxConcurrency: provider.maxConcurrency } : {}),
-    methods: methodsHook(),
-    loader: loaderHook(),
-    usage: usageHook(),
-    checkin: checkinHook(),
-    action: actionHook(),
-  },
-  provider: { id: PROVIDER, models: modelsHook() },
-})
+// 契约铁律：fetch 优先用宿主注入的 options.fetch（代理/CA/隔离与宿主一致），没注入就回退 globalThis.fetch。
+// 注入是实例级的：fetcher 随工厂闭包进各钩子、挂到 credential 上，同进程多实例互不覆盖。
+export const DDesignPlugin = async (input, options) => {
+  const fetcher = typeof options?.fetch === "function" ? options.fetch : null
+  return {
+    config: configHook(),
+    auth: {
+      provider: PROVIDER,
+      icon: manifest.magpie.icon,
+      ...(provider.maxConcurrency ? { maxConcurrency: provider.maxConcurrency } : {}),
+      methods: methodsHook(fetcher),
+      loader: loaderHook(fetcher),
+      usage: usageHook(fetcher),
+      checkin: checkinHook(fetcher),
+      action: actionHook(fetcher),
+    },
+    provider: { id: PROVIDER, models: modelsHook() },
+  }
+}
 
 export const _internal = { manifest, provider }

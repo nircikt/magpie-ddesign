@@ -140,7 +140,8 @@ export async function readRecords(credential, { pageNo = 1, pageSize = 20, signa
     actionType: String(item?.actionType ?? ""),
     desc: String(item?.actionTypeDesc ?? ""),
     createdAt: item?.gmtCreate ?? null,
-    expiresAt: item?.gmtExpiredlid ?? null,
+    // 站点真实字段是 gmtExpiredlid（历史拼写）；兼容 gmtExpired/gmtExpire 防上游改名后到期日恒 null
+    expiresAt: item?.gmtExpiredlid ?? item?.gmtExpired ?? item?.gmtExpire ?? null,
   }))
 }
 

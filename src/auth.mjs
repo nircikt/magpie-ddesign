@@ -13,10 +13,12 @@ import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks,
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask } from "./media.mjs"
+import { fetcherOf, withFetcher } from "./fetch-impl.mjs"
 import { sniffExt, uploadAssets } from "./asset.mjs"
 
-async function verifyCookie(cookies, { signal } = {}) {
+async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
   const credential = { cookie: cookies.cookie, csrf: cookies.csrf }
+  credential.fetcher = typeof fetcher === "function" ? fetcher : null
   try {
     const user = await readUser(credential, { signal })
     if (!user?.userId) return { ok: false, error: "登录成功但没读到账号信息，请重试一次" }
@@ -49,7 +51,7 @@ function successFromUser(cookies, user) {
   }
 }
 
-export function methodsHook() {
+export function methodsHook(fetcher = null) {
   return [
     {
       type: "oauth",
@@ -60,7 +62,7 @@ export function methodsHook() {
         opened: true,
         instructions: "在弹出的浏览器窗口里登录堆友（手机号或扫码）。登录成功后窗口会自动关闭；没装 Chrome / Edge 就用下面的「粘贴 Cookie」。",
         async callback(_value, { signal, onProgress } = {}) {
-          const result = await browserLogin({ verify: verifyCookie, signal, onProgress })
+          const result = await browserLogin({ verify: (cookies, ctx) => verifyCookie(cookies, ctx, fetcher), signal, onProgress })
           if (result.type !== "success") return { type: "failed", error: result.error }
           const success = successFromUser({ cookie: result.cookie, csrf: result.csrf }, result.account)
           if (!success) return { type: "failed", error: "登录成功但账号 id 为空，请重试一次" }
@@ -78,7 +80,7 @@ export function methodsHook() {
         if (!cookie.includes("=")) return { type: "failed", error: "把浏览器里 d.design 的整段 Cookie 粘进来（F12 → Application → Cookies）" }
         const csrf = /(?:^|;\s*)XSRF-TOKEN=([^;]+)/.exec(cookie)?.[1] ?? ""
         try {
-          const user = await readUser({ cookie, csrf })
+          const user = await readUser(withFetcher({ cookie, csrf }, fetcher))
           if (!user?.userId) return { type: "failed", error: "这段 Cookie 读不到账号，确认是在 d.design 登录后的 Cookie" }
           const success = successFromUser({ cookie, csrf }, user)
           if (!success) return { type: "failed", error: "账号 id 为空，请重试" }
@@ -112,9 +114,9 @@ function invalidateUsage(credential) {
   if (key) usageCache.delete(key)
 }
 
-export function usageHook() {
+export function usageHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = readCredential(await getAuth())
+    const credential = withFetcher(readCredential(await getAuth()), fetcher)
     if (!credential.cookie) return { error: "未登录堆友" }
     const cacheKey = usageCacheKey(credential)
     const hit = usageCache.get(cacheKey)
@@ -557,9 +559,9 @@ function sseFromPayload(chunks, model) {
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
 }
 
-export function loaderHook() {
+export function loaderHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = readCredential(await getAuth())
+    const credential = withFetcher(readCredential(await getAuth()), fetcher)
     if (!credential.cookie) return {}
     return {
       baseURL: AGENT_BASE,
@@ -569,7 +571,18 @@ export function loaderHook() {
         try {
           if (/\/images\/(generations|edits)\b/.test(url)) return await handleImage(credential, init)
           if (/\/videos\/generations\b/.test(url)) return await handleVideo(credential, init)
-          if (!/\/chat\/completions\b/.test(url)) return fetch(input, init)
+          if (!/\/chat\/completions\b/.test(url)) {
+            // 透传路径（如 /models）也要带登录态，否则站点按匿名处理
+            const passHeaders = new Headers(init?.headers)
+            passHeaders.set("cookie", credential.cookie)
+            passHeaders.delete("authorization")
+            passHeaders.delete("host")
+            if (credential.csrf) {
+              passHeaders.set("x-csrf-token", credential.csrf)
+              passHeaders.set("x-xsrf-token", credential.csrf)
+            }
+            return fetcherOf(credential)(input, { ...init, headers: passHeaders })
+          }
           const headers = new Headers(init?.headers)
           headers.set("cookie", credential.cookie)
           headers.delete("authorization")
@@ -596,7 +609,7 @@ export function loaderHook() {
           }
           const wantStream = parsedBody?.stream !== false
           if (wantStream) headers.set("accept", "text/event-stream")
-          const response = await fetch(`${AGENT_BASE}/chat/completions`, {
+          const response = await fetcherOf(credential)(`${AGENT_BASE}/chat/completions`, {
             method: "POST",
             headers,
             body: requestBody,
@@ -660,9 +673,9 @@ export function loaderHook() {
   }
 }
 
-export function actionHook() {
+export function actionHook(fetcher = null) {
   return async (getAuth, _provider, { id, signal } = {}) => {
-    const credential = readCredential(await getAuth())
+    const credential = withFetcher(readCredential(await getAuth()), fetcher)
     if (!credential.cookie) return { message: "未登录堆友，请先登录" }
     if (id === "activity") return { message: "活动页已打开", url: ACTIVITY_URL }
     if (id === "checkin") {
@@ -704,9 +717,9 @@ export function actionHook() {
   }
 }
 
-export function checkinHook() {
+export function checkinHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = readCredential(await getAuth())
+    const credential = withFetcher(readCredential(await getAuth()), fetcher)
     if (!credential.cookie) return { outcome: "failed", message: "堆友未登录" }
     try {
       const daily = await claimDaily(credential)

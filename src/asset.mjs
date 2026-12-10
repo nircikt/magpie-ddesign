@@ -9,6 +9,7 @@ import crypto from "node:crypto"
 import https from "node:https"
 import { API } from "./context.mjs"
 import { DesignError, request } from "./http.mjs"
+import { fetcherOf, fetchWith } from "./fetch-impl.mjs"
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp|gif|heic)$/i
 const VIDEO_EXT = /\.(mp4|mov|webm|m4v)$/i
@@ -116,10 +117,10 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
 }
 
 /** 从 URL / data URL / 裸 base64 取字节。 */
-export async function bytesOf(source, { signal, timeoutMs = 30_000 } = {}) {
+export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } = {}) {
   if (source instanceof Uint8Array || Buffer.isBuffer(source)) return { bytes: Buffer.from(source), mime: "" }
   // {url} 对象与字符串 URL 同义（firstMedia 归一化前的原始形态也可能流到这里）
-  if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs })
+  if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs, httpFetch })
   const text = String(source ?? "").trim()
   if (!text) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const dataUrl = /^data:([^;]+);base64,(.*)$/is.exec(text)
@@ -131,7 +132,7 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000 } = {}) {
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
     let response
     try {
-      response = await fetch(text, { signal: combined })
+      response = await (httpFetch ?? fetchWith)(text, { signal: combined })
     } catch (error) {
       if (signal?.aborted) throw new DesignError("参考素材下载已取消", { code: "ABORTED" })
       if (error?.name === "TimeoutError" || timeout.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
@@ -160,7 +161,7 @@ function decodeBase64(text) {
  * @returns {Promise<{fileId:string, url?:string, name:string}>}
  */
 export async function uploadAsset(credential, source, { fileName, signal, fetcher } = {}) {
-  const { bytes, mime } = await bytesOf(source, { signal })
+  const { bytes, mime } = await bytesOf(source, { signal, httpFetch: fetcherOf(credential) })
   if (!bytes.length) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const namedExt = extOf(fileName, mime)
   const ext = namedExt === "bin" ? sniffExt(bytes) : namedExt

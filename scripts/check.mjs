@@ -9,9 +9,10 @@
 //   · 动态 import 真实源码断言（不是重抄表达式）；每节独立 catch —— 单条断言抛异常记 FAIL，
 //     已收集的结果照样打印，脚本不崩。
 //
-// 覆盖 8 组断言：
+// 覆盖 9 组断言：
 //   1 manifest / 2 入口导出 / 3 工厂形状 / 4 config 静态模型 / 5 provider.models 动态目录
 //   6 源码卫生（无本机路径 / 无真凭据 / 无 {{SECRET_}} 残留）/ 7 图标一致性 / 8 无裸包名依赖
+//   9 行为层：真实跑 tests/（打桩 fetch 跑 loader，形状对了但行为坏了也算失败）
 //
 // 注：脚本里本身就写着禁用词的正则，所以扫描范围只含 index.mjs 与 src/**/*.mjs，
 //     不含 scripts/ 与 tests/（否则自匹配）。
@@ -358,6 +359,7 @@ await section("5/8 provider.models 动态目录", async () => {
     if (missOut.length) badOut.push(`${id}(缺 ${missOut.join("/")})`)
 
     if (typeof e?.capabilities?.toolcall !== "boolean") badToolcall.push(`${id}(${show(e?.capabilities?.toolcall)})`)
+    if (typeof e?.toolcall !== "boolean") badToolcall.push(`${id}(顶层 toolcall=${show(e?.toolcall)})`)
     if (!(typeof e?.limit?.context === "number" && e.limit.context >= 1)) badCtx.push(`${id}(limit.context=${show(e?.limit?.context)})`)
     if (e?.status !== "active") badStatus.push(`${id}(status=${show(e?.status)})`)
   }
@@ -370,7 +372,7 @@ await section("5/8 provider.models 动态目录", async () => {
   )
   check(badIn.length === 0, "capabilities.input 五类布尔齐全（text/image/audio/video/pdf）", summarize(badIn), "全部齐全")
   check(badOut.length === 0, "capabilities.output 五类布尔齐全（text/image/audio/video/pdf）", summarize(badOut), "全部齐全")
-  check(badToolcall.length === 0, "capabilities.toolcall 是 boolean", summarize(badToolcall), "全部合法")
+  check(badToolcall.length === 0, "capabilities.toolcall 与顶层 toolcall 都是 boolean", summarize(badToolcall), "全部合法")
   check(badCtx.length === 0, "每条目 limit.context >= 1", summarize(badCtx), "全部合法")
   check(badStatus.length === 0, '每条目 status === "active"', summarize(badStatus), "全部 active")
 })

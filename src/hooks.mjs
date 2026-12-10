@@ -95,6 +95,8 @@ export function modelsHook() {
         apiId: model.apiId,
         api: { id: model.apiId, url: AGENT_BASE, npm: SDK },
         status: "active",
+        // 动态目录顶层也要写 toolcall：只写 capabilities.toolcall 在部分宿主路径下静默为假（BUG #148 同款）
+        toolcall: model.tools,
         capabilities: {
           reasoning: model.reasoning,
           attachment: model.vision,
@@ -114,6 +116,7 @@ export function modelsHook() {
         api: { id: model.apiId, url: AGENT_BASE, npm: SDK },
         status: "active",
         free: model.free > 0,
+        toolcall: false,
         capabilities: {
           reasoning: false,
           attachment: true,

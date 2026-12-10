@@ -559,3 +559,53 @@ test("V2V 只传尾帧报 UNSUPPORTED_LAST_FRAME，不再引导补首帧", () =>
     (error) => error.code === "UNSUPPORTED_LAST_FRAME",
   )
 })
+
+test("工厂接宿主注入的 options.fetch：注入出口被真实使用", async () => {
+  const injected = []
+  const plugin = await DDesignPlugin({}, {
+    fetch: async (input, init = {}) => {
+      injected.push({ url: String(input), init })
+      return jsonResponse(200, CHAT_OK)
+    },
+  })
+  const response = await ask(await plugin.auth.loader(getAuth))
+  assert.equal(response.status, 200)
+  assert.ok(injected.length >= 1, "请求必须走宿主注入的 fetch 出口")
+  assert.equal((await response.json()).choices[0].message.content, "你好")
+})
+
+test("fetch 注入是实例级：两个实例互不覆盖，无注入实例不复位已注入实例", async () => {
+  const callsA = []
+  const callsB = []
+  const pluginA = await DDesignPlugin({}, { fetch: async (input, init = {}) => { callsA.push(String(input)); return jsonResponse(200, CHAT_OK) } })
+  const pluginB = await DDesignPlugin({}, { fetch: async (input, init = {}) => { callsB.push(String(input)); return jsonResponse(200, CHAT_OK) } })
+  const pluginPlain = await DDesignPlugin()
+  const loaderA = await pluginA.auth.loader(getAuth)
+  const loaderB = await pluginB.auth.loader(getAuth)
+  const loaderPlain = await pluginPlain.auth.loader(getAuth)
+  const stub = stubUpstream(async () => jsonResponse(200, CHAT_OK))
+  try {
+    await ask(loaderA)
+    await ask(loaderB)
+    await ask(loaderPlain)
+  } finally {
+    stub.restore()
+  }
+  assert.equal(callsA.length, 1, "A 的请求必须走 A 的注入出口")
+  assert.equal(callsB.length, 1, "B 的请求必须走 B 的注入出口")
+})
+
+test("透传路径（/models）也带 cookie 与 csrf，不再按匿名透传", async () => {
+  const plugin = await DDesignPlugin()
+  const hook = await plugin.auth.loader(getAuth)
+  const stub = stubUpstream(async () => jsonResponse(200, { data: [] }))
+  try {
+    const response = await hook.fetch("https://d.design/api/agent/v1/models", { method: "GET" })
+    assert.equal(response.status, 200)
+    const headers = new Headers(stub.calls[0].init.headers)
+    assert.ok(headers.get("cookie"), "透传必须带 cookie")
+    assert.equal(headers.get("authorization"), null)
+  } finally {
+    stub.restore()
+  }
+})

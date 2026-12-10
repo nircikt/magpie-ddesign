@@ -139,7 +139,10 @@ test("单个任务失败不打断整轮", async () => {
 test("readBalance / readRecords 读真实形状", async () => {
   const mock = mockFetch((call) => {
     if (call.url.endsWith("/getPoint")) return { body: { success: true, data: { amount: 200, coinAmount: 0, teamId: "DUIYOU" } } }
-    return { body: { success: true, data: { list: [{ count: 80, actionType: "EVERYDAY_LOGIN", actionTypeDesc: "每日登录", gmtCreate: "2026-12-07T03:50:00.000+00:00" }] } } }
+    return { body: { success: true, data: { list: [
+      { count: 80, actionType: "EVERYDAY_LOGIN", actionTypeDesc: "每日登录", gmtCreate: "2026-12-07T03:50:00.000+00:00", gmtExpiredlid: "2027-01-06T03:50:00.000+00:00" },
+      { count: 5, actionType: "BASIC_1", actionTypeDesc: "基础任务", gmtCreate: "2026-12-07T04:00:00.000+00:00", gmtExpired: "2027-01-06T04:00:00.000+00:00" },
+    ] } } }
   })
   try {
     const balance = await readBalance(credential)
@@ -147,5 +150,7 @@ test("readBalance / readRecords 读真实形状", async () => {
     assert.equal(balance.teamId, "DUIYOU")
     const records = await readRecords(credential)
     assert.equal(records[0].desc, "每日登录")
+    assert.equal(records[0].expiresAt, "2027-01-06T03:50:00.000+00:00", "站点真实字段 gmtExpiredlid 必须读出到期日")
+    assert.equal(records[1].expiresAt, "2027-01-06T04:00:00.000+00:00", "上游改名 gmtExpired 也要兜底读出")
   } finally { mock.restore() }
 })

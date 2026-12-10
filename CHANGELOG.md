@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.0.7 — 2026-12-11
+
+第五轮全面自检（独立子代理 audit-107 活代码审计 + 主会话复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。
+
+- **补契约铁律：工厂接宿主注入的 `options.fetch`**。原来 `DDesignPlugin()` 忽略入参、全站请求裸用 `globalThis.fetch`，与宿主的代理 / CA / 隔离策略脱节。现在工厂捕获 `options.fetch`，随实例闭包挂到 `credential.fetcher`，http / 媒体下载 / loader 透传统一走 `credential.fetcher ?? globalThis.fetch`。
+- **修 P1：fetch 注入做成实例级，杜绝跨实例覆盖**。第一版注入挂在模块级单例上，同进程多实例（网关 / GUI / 重载）后建实例赢者通吃，一次无注入的实例化还会把所有已注入实例复位回 `globalThis.fetch`。现在注入是实例闭包（`withFetcher` 挂凭据），双实例探针证实 A/B 各走各的出口、无注入实例不影响已注入实例。
+- **修 P2：动态目录文本条目缺顶层 `toolcall`**。只写 `capabilities.toolcall` 在部分宿主路径下静默为假（BUG #148 同款）。现在文本 / 媒体条目顶层都写 `toolcall`，check.mjs 增加顶层布尔断言。
+- **修 P2：流水到期日字段兜底**。`readRecords` 只认站点历史拼写 `gmtExpiredlid`，上游一旦改名到期日恒 null。现在 `gmtExpiredlid ?? gmtExpired ?? gmtExpire` 三级兜底，测试补 `expiresAt` 断言（原来只测 desc，假绿）。
+- **修 P3：loader 透传路径不带登录态**。非 chat/media 的 URL（如 `/models`）原来裸透传，站点按匿名处理。现在透传也带 cookie / csrf、删 authorization。
+- **修 P3：`aggregateChat` 乱序 / 缺 index 的 tool_calls 分片产生稀疏数组**。`JSON.stringify` 出 `[null,…]`。现在聚合结束压实成稠密数组。
+- **加固：站内请求整段读取也防空闲挂死**。`request()` 的 `response.text()` 原来无保护，首字节后上游挂死会永久等。新增 `readResponseText`（30s 空闲即 cancel + TIMEOUT）。
+- **回归**：`node --test` 从 113 个用例增至 **117 个，117 通过 / 0 失败**（新增：注入出口被使用、双实例隔离、透传带 cookie、稀疏 tool_calls 压实、expiresAt 双字段）；`node scripts/check.mjs` 70 / 0。
+- **未修留档**：`filterSseStream` 对「被跳过事件后无空行直接跟 data」的非规范流会吞正文（SSE 规范要求空行分隔，站点实测规范）；签到 / claim-all 并发无去重（站点 finishTask 幂等，不重复扣豆，仅重复 POST）；config 静态模型无 `status`（契约未强制）；TEXT_MODELS cost 字段与 csrf 两路编码仍按 1.0.6 留档。
+
 ## 1.0.6 — 2026-12-11
 
 第四轮全面自检（独立子代理审计 + 主会话逐文件复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。

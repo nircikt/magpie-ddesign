@@ -79,6 +79,11 @@ export function aggregateChat(chunks, { model } = {}) {
     if (choice.finish_reason) output.choices[0].finish_reason = normalizeFinish(choice.finish_reason)
   }
   if (!output.id) output.id = `chatcmpl-${Date.now()}`
+  // 分片乱序/缺 index 会留下稀疏槽位，JSON.stringify 出 [null,…]；压实成稠密数组
+  if (Array.isArray(output.choices[0].message.tool_calls)) {
+    output.choices[0].message.tool_calls = output.choices[0].message.tool_calls.filter(Boolean)
+    if (!output.choices[0].message.tool_calls.length) delete output.choices[0].message.tool_calls
+  }
   return output
 }
 

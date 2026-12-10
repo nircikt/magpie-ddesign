@@ -4,6 +4,27 @@
 // 站点自己的 code 保留在 error.code 上，调用方按它决定是"登录失效"还是"模型不可用"。
 
 import { WEB_BASE } from "./context.mjs"
+import { fetcherOf } from "./fetch-impl.mjs"
+
+/** 整段读取响应体也要防空闲挂死：首字节后上游不动时按超时报错，不永久等。 */
+async function readResponseText(response, idleMs = 30_000) {
+  if (!response.body) return response.text()
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  for (;;) {
+    const read = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { reader.cancel().catch(() => {}); reject(new DesignError("响应体读取超时", { code: "TIMEOUT", retryable: true })) }, idleMs)
+      reader.read().then(
+        (chunk) => { clearTimeout(timer); resolve(chunk) },
+        (error) => { clearTimeout(timer); reject(error) },
+      )
+    })
+    if (read.done) break
+    if (read.value) text += decoder.decode(read.value, { stream: true })
+  }
+  return text + decoder.decode()
+}
 
 // 排查用：只记录「哪个接口、什么状态、凭据形态」，绝不记录凭据内容。
 // 写到 stderr，宿主的插件日志会带出来，排查完可以删掉这一段。
@@ -67,13 +88,13 @@ export async function request(credential, path, { method, body, signal, timeoutM
     const onAbort = () => controller.abort(new DesignError("请求已取消", { code: "ABORTED" }))
     signal?.addEventListener("abort", onAbort, { once: true })
     try {
-      const response = await fetch(`${origin}${path}`, {
+      const response = await fetcherOf(credential)(`${origin}${path}`, {
         method: verb,
         headers: headersOf(credential, { json: body !== undefined }),
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       })
-      const text = await response.text()
+      const text = await readResponseText(response)
       let payload = null
       try {
         payload = text ? JSON.parse(text) : null

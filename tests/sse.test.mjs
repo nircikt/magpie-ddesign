@@ -64,3 +64,14 @@ test("filterSseStream 过滤 meta 事件并保留 message 流", async () => {
   assert.equal(text.includes('"b"'), true)
   assert.equal(text.includes("[DONE]"), true)
 })
+
+test("aggregateChat 乱序/缺 index 的 tool_calls 分片压实成稠密数组，不出 [null,…]", () => {
+  const out = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: "t2", function: { name: "f2", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "f0", arguments: "{}" } }] } }] },
+  ])
+  const calls = out.choices[0].message.tool_calls
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(Boolean), "不允许稀疏槽位")
+  assert.equal(JSON.stringify(calls).includes("null"), false)
+})
