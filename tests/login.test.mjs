@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 
 import { accountIdOf, cookieOf, csrfOf, readCredential } from "../src/credential.mjs"
 import { browserCandidates, browserLogin, loginTimeoutMs } from "../src/browser-login.mjs"
@@ -13,7 +14,7 @@ test("accountIdOf 优先站点 userId，多账号不会撞成同一个 id", () =
   assert.match(finger, /^cookie:[0-9a-f]{16}$/)
   assert.ok(!finger.includes("u-1"))
   assert.equal(accountIdOf({}, "DUIYOU_UID=u-1; sid=a"), finger)
-  assert.equal(accountIdOf({}, "sid=a"), "cookie:" + accountIdOf({}, "sid=a").slice(7))
+  assert.equal(accountIdOf({}, "sid=a"), "cookie:" + createHash("sha256").update("sid=a").digest("hex").slice(0, 16))
   assert.notEqual(accountIdOf({}, "sid=a"), accountIdOf({}, "sid=b"))
   assert.equal(accountIdOf({}, ""), "")
 })

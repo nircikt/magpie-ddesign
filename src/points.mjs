@@ -49,10 +49,7 @@ export async function claimTask(credential, actionType, { signal } = {}) {
  * 站点把签到做成任务 EVERYDAY_LOGIN，领到就是 80 堆豆。
  */
 export async function claimDaily(credential, { signal } = {}) {
-  const tasks = await readTasks(credential, { signal }).catch((error) => {
-    if (error instanceof DesignError) throw error
-    throw error
-  })
+  const tasks = await readTasks(credential, { signal })
   const task = findDailyTask(tasks)
   if (!task) return { state: "missing", tasks, credit: 0 }
   if (task.finished) return { state: "already", task, tasks, credit: 0 }

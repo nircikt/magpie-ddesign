@@ -55,8 +55,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function readCookies(port) {
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json()
+async function readCookies(port, signal) {
+  // /json 也要超时 + 可取消：调试端口接受连接但不响应时，裸 fetch 会让登录循环永久停摆，
+  // 用户取消无效、finally 不执行、浏览器窗口与临时 profile 泄漏（audit-109 P2-4）
+  const guard = AbortSignal.timeout(5_000)
+  const combined = signal ? AbortSignal.any([guard, signal]) : guard
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: combined })).json()
   const page = targets.find((target) => target.type === "page" && String(target.url).includes("d.design")) ?? targets.find((target) => target.type === "page")
   if (!page) return null
   const socket = new WebSocket(page.webSocketDebuggerUrl)
@@ -187,7 +191,7 @@ export async function browserLogin({
       if (signal?.aborted) return { type: "failed", error: "登录已取消" }
       if (child.exitCode !== null) return { type: "failed", error: lastError || "浏览器窗口被关掉了，重新点一次登录。" }
       try {
-        const cookies = await readCookies(port)
+        const cookies = await readCookies(port, signal)
         if (cookies) {
           const verification = await verify(cookies, { signal })
           if (verification?.ok) {

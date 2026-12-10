@@ -10,7 +10,7 @@ import { accountIdOf, readCredential } from "./credential.mjs"
 import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
-import { MEDIA_BY_API_ID, MEDIA_BY_ID, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
+import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask } from "./media.mjs"
 import { fetcherOf, withFetcher } from "./fetch-impl.mjs"
@@ -143,7 +143,7 @@ export function usageHook(fetcher = null) {
           display: `剩余 ${balance.amount} 堆豆`,
           aside: true,
         },
-        ...(dueToday != null ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
+        ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
           display: `可领 ${tasks.filter((task) => !task.finished && task.taskType !== "EVERYDAY").length} / ${tasks.length} 个`,
@@ -174,14 +174,6 @@ export function usageHook(fetcher = null) {
   }
 }
 
-function bodyOf(init) {
-  try {
-    return JSON.parse(typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body))
-  } catch {
-    return null
-  }
-}
-
 function mediaResult(works, extra = {}) {
   return new Response(JSON.stringify({
     created: Math.floor(Date.now() / 1000),
@@ -196,22 +188,39 @@ function mediaResult(works, extra = {}) {
 export function refSourcesOf(body) {
   const normalize = (value) => (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value) && typeof value.url === "string" ? value.url : value)
   const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize)
+  // 跨字段去重保序：OpenAI 风格客户端常把同一张图同时放 image 与 image_url，
+  // 不去重的话上限 1 的模型假 400，上限内也重复上传两份素材（audit-109 P2-3）
+  const dedupe = (list) => {
+    const seen = new Set()
+    const out = []
+    for (const item of list) {
+      const key = typeof item === "string" ? item : item && typeof item === "object" && typeof item.url === "string" ? `url:${item.url}` : null
+      if (key != null) {
+        if (seen.has(key)) continue
+        seen.add(key)
+      }
+      out.push(item)
+    }
+    return out
+  }
   return {
-    images: [...pick(body?.image), ...pick(body?.image_url), ...pick(body?.images), ...pick(body?.reference_images), ...pick(body?.init_image)],
-    videos: [...pick(body?.reference_videos), ...pick(body?.video), ...pick(body?.ref_video)],
+    images: dedupe([...pick(body?.image), ...pick(body?.image_url), ...pick(body?.images), ...pick(body?.reference_images), ...pick(body?.init_image)]),
+    videos: dedupe([...pick(body?.reference_videos), ...pick(body?.video), ...pick(body?.ref_video)]),
   }
 }
 
-/** 模型名是不是本站认识的：表内展示名、表内 apiId（可能自带 `/`），或站点自己的 32 位 publicId。 */
+/** 模型名是不是本站认识的：表内展示名、表内 apiId（可能自带 `/`）、站点自己的 32 位 publicId，
+ *  或带「· 免费N次」后缀的展示名（与 specOf 的名字解析对齐，audit-109 P3-10）。 */
 export function modelKnown(modelId) {
-  const raw = String(modelId ?? "").split("::")[0]
+  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费\d+次\s*$/, "")
   if (!raw) return false
   const hit = (value) => MEDIA_BY_ID.has(value) || MEDIA_BY_API_ID.has(value) || TEXT_BY_API_ID.has(value)
   if (hit(raw)) return true
   // 宿主会加 `<provider>/` 前缀；但 apiId 自己也可能带 `/`（moonshot/kimi-k2.7-code），所以两种都试
   const bare = raw.replace(/^[^/]*\//, "")
   if (bare !== raw && hit(bare)) return true
-  return /^[0-9a-f]{32}$/i.test(bare)
+  if (/^[0-9a-f]{32}$/i.test(bare)) return true
+  return MEDIA_MODELS.some((item) => item.name === bare)
 }
 
 /** 打错的模型名立刻 404，别让它白跑一趟上游（实测要白等 36s 才拿到空回复）。 */
@@ -234,7 +243,21 @@ export async function parseMediaRequest(init) {
   } catch {}
   if (raw == null) return { body: {}, files: [] }
   if (typeof raw === "string") {
-    try { return { body: JSON.parse(raw), files: [] } } catch { return { body: {}, files: [] } }
+    try { return { body: JSON.parse(raw), files: [] } } catch {}
+    // urlencoded 字符串体（宿主/客户端偶尔用 form 编码）：JSON 解不开就按表单解，
+    // 不能静默丢成 {} 再报「prompt 必填」（audit-109 P3-1）
+    if (/urlencoded/i.test(headerType) || /^[^=&\s]+=[^&]*(&[^=&\s]+=[^&]*)*$/.test(raw)) {
+      try {
+        const form = new URLSearchParams(raw)
+        const body = {}
+        for (const key of new Set(form.keys())) {
+          const values = form.getAll(key)
+          body[key] = values.length > 1 ? values : values[0]
+        }
+        return { body, files: [] }
+      } catch {}
+    }
+    return { body: {}, files: [] }
   }
   if (raw instanceof Uint8Array) {
     try { return { body: JSON.parse(new TextDecoder().decode(raw)), files: [] } } catch {}
@@ -257,6 +280,7 @@ export async function parseMediaRequest(init) {
         ratio: strOf("ratio"),
         clarity: strOf("clarity"),
         duration: strOf("duration"),
+        seconds: strOf("seconds"),
         image: pickStrings("image_url", "image_urls", "image", "images"),
         reference_images: pickStrings("reference_images"),
         // 视频接口字段：参考视频 / 显式首尾帧，字符串形态也要收（与 JSON 体同契约）
@@ -283,7 +307,7 @@ export async function filesToSources(files) {
     let ext = /png/i.test(type) ? "png" : /jpe?g/i.test(type) ? "jpg" : /webp/i.test(type) ? "webp" : /gif/i.test(type) ? "gif" : /mp4/i.test(type) ? "mp4" : /mov/i.test(type) ? "mov" : /webm/i.test(type) ? "webm" : ""
     // 未知 MIME 不能瞎兜底成 png：GIF 字节标成 image/png 传上去站点照样拒。
     if (!ext) ext = sniffExt(bytes)
-    if (ext === "bin") throw new DesignError("参考素材类型无法识别，只支持图片（png/jpg/webp/gif）或视频（mp4/mov/webm）", { code: "UNSUPPORTED_MEDIA", status: 400 })
+    if (ext === "bin") throw new DesignError("参考素材类型无法识别，只支持图片（png/jpg/webp/gif/bmp/heic）或视频（mp4/mov/webm）", { code: "UNSUPPORTED_MEDIA", status: 400 })
     const name = file.name && /\.[a-z0-9]+$/i.test(file.name) ? file.name : `reference-${index + 1}.${ext}`
     const kind = /^(mp4|mov|webm|m4v)$/i.test(ext) || /^video\//i.test(type) ? "video" : "image"
     out.push({ bytes, name, kind })
@@ -688,6 +712,9 @@ export function actionHook(fetcher = null) {
         return { message: "签到任务当前不满足领取条件，可能需要先完成站内验证或前置任务" }
       } catch (error) {
         return { message: `签到失败：${String(error?.message ?? error)}` }
+      } finally {
+        // 动作结束再失效一次：动作进行中并发的 usage 会把旧余额缓存 60s（audit-109 P3-7）
+        invalidateUsage(credential)
       }
     }
     if (id === "refresh" || id === "quota") {
@@ -711,6 +738,8 @@ export function actionHook(fetcher = null) {
         return { message: `已领取：${names.join("、")} +${credit} 堆豆` }
       } catch (error) {
         return { message: `领取失败：${String(error?.message ?? error)}` }
+      } finally {
+        invalidateUsage(credential)
       }
     }
     return { message: `未知操作：${id || "(空)"}` }

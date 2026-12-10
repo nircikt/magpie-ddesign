@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance } from "../src/points.mjs"
+import { actionHook, usageHook } from "../src/auth.mjs"
 
 const credential = { cookie: "sid=test", csrf: "csrf-test" }
 
@@ -153,4 +154,46 @@ test("readBalance / readRecords 读真实形状", async () => {
     assert.equal(records[0].expiresAt, "2027-01-06T03:50:00.000+00:00", "站点真实字段 gmtExpiredlid 必须读出到期日")
     assert.equal(records[1].expiresAt, "2027-01-06T04:00:00.000+00:00", "上游改名 gmtExpired 也要兜底读出")
   } finally { mock.restore() }
+})
+
+function usageResponse(body) {
+  return { ok: true, status: 200, text: async () => JSON.stringify(body) }
+}
+
+test("usage：expiring.pointCount=0 不显示「0 个今天到期」（audit-109 P3-8）", async () => {
+  const fetcher = async (url) => {
+    const target = String(url)
+    if (target.includes("getPoint")) return usageResponse({ success: true, data: { amount: 5, userId: "u1" } })
+    if (target.includes("getExpiringBalance")) return usageResponse({ success: true, data: { pointCount: 0 } })
+    if (target.includes("queryPointTaskNew")) return usageResponse({ success: true, data: [] })
+    return usageResponse({ success: true, data: null })
+  }
+  const usage = await usageHook(fetcher)(async () => ({ metadata: { cookie: "sid=usage-zero-test", csrf: "c" } }))
+  assert.equal(usage.windows.some((w) => w.name === "今日到期"), false, "0 个到期不该占一行")
+  assert.equal(usage.windows[0].balance, 5)
+})
+
+test("usage：签到进行中的并发读不把旧余额缓存 60s（audit-109 P3-7）", async () => {
+  let balance = 100
+  const fetcher = async (url) => {
+    const target = String(url)
+    if (target.includes("finishTask")) {
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      balance = 180
+      return usageResponse({ success: true, data: { givePoint: true, pointCount: 80 } })
+    }
+    if (target.includes("getPoint")) return usageResponse({ success: true, data: { amount: balance, userId: "u1" } })
+    if (target.includes("queryPointTaskNew")) return usageResponse({ success: true, data: [{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }] })
+    if (target.includes("getExpiringBalance")) return usageResponse({ success: true, data: { pointCount: 0 } })
+    return usageResponse({ success: true, data: null })
+  }
+  const getAuth = async () => ({ metadata: { cookie: "sid=usage-race-test", csrf: "c" } })
+  const action = actionHook(fetcher)(getAuth, null, { id: "checkin" })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const mid = await usageHook(fetcher)(getAuth)
+  assert.equal(mid.windows[0].balance, 100, "签到进行中读到旧余额是正常的")
+  const result = await action
+  assert.match(result.message, /签到成功/)
+  const after = await usageHook(fetcher)(getAuth)
+  assert.equal(after.windows[0].balance, 180, "动作结束后必须失效缓存重读，不能沿用动作中的旧值")
 })

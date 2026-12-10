@@ -7,7 +7,7 @@ import { WEB_BASE } from "./context.mjs"
 import { fetcherOf } from "./fetch-impl.mjs"
 
 /** 整段读取响应体也要防空闲挂死：首字节后上游不动时按超时报错，不永久等。 */
-async function readResponseText(response, idleMs = 30_000) {
+export async function readResponseText(response, idleMs = 30_000) {
   if (!response.body) return response.text()
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
@@ -27,8 +27,10 @@ async function readResponseText(response, idleMs = 30_000) {
 }
 
 // 排查用：只记录「哪个接口、什么状态、凭据形态」，绝不记录凭据内容。
-// 写到 stderr，宿主的插件日志会带出来，排查完可以删掉这一段。
+// 默认静默，DDESIGN_DEBUG=1 时写到 stderr，宿主的插件日志会带出来。
 function debugLog(entry) {
+  // 默认静默：每个失败请求都往宿主日志写一行会刷屏；排查时设 DDESIGN_DEBUG=1 打开
+  if (!process.env.DDESIGN_DEBUG) return
   try {
     console.error("[ddesign-debug]", JSON.stringify(entry))
   } catch {}
@@ -61,6 +63,11 @@ function isRetryable(status) {
 
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
+    // signal 已经 aborted 时监听器永不触发：不前置检查就会照常睡完再重发（audit-109 P2-1）
+    if (signal?.aborted) {
+      reject(new DesignError("请求已取消", { code: "ABORTED" }))
+      return
+    }
     const onAbort = () => { clearTimeout(timer); reject(new DesignError("请求已取消", { code: "ABORTED" })) }
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort)
@@ -132,6 +139,9 @@ export async function request(credential, path, { method, body, signal, timeoutM
       if (payload === null) throw new DesignError("堆友接口返回了非 JSON 内容", { code: "BAD_PAYLOAD", status: response.status })
       return payload.data ?? null
     } catch (error) {
+      // 用户已取消：无论上游/注入 fetch 把 abort 包成什么错误，都按 ABORTED(499) 报，
+      // 不能包成 NETWORK(503/retryable) 让宿主重试一个已取消的请求（audit-109 P2-1/P2-2）
+      if (signal?.aborted) throw new DesignError("请求已取消", { code: "ABORTED" })
       const retryable = error instanceof DesignError ? error.retryable : true
       if (canRetryVerb && attempt <= retries && retryable) {
         await sleep(300 * attempt, signal)

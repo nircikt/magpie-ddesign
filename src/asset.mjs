@@ -22,6 +22,7 @@ export function extOf(name, mime) {
   if (/webp/i.test(String(mime ?? ""))) return "webp"
   if (/mp4/i.test(String(mime ?? ""))) return "mp4"
   if (/mov/i.test(String(mime ?? ""))) return "mov"
+  if (/heic|heif/i.test(String(mime ?? ""))) return "heic"
   return "bin"
 }
 
@@ -48,7 +49,12 @@ export function sniffExt(bytes) {
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "jpg"
   if (data.length >= 12 && data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") return "webp"
   if (data.length >= 12 && data.toString("ascii", 4, 8) === "ftyp") {
-    return data.toString("ascii", 8, 12).startsWith("qt") ? "mov" : "mp4"
+    const brand = data.toString("ascii", 8, 12)
+    if (brand.startsWith("qt")) return "mov"
+    // HEIC/HEIF 也是 ftyp 容器（heic/heix/hevc/hevx/mif1/msf1），是图片不是视频；
+    // 不认出来会被当 mp4 上传成 video/mp4，站点按视频处理直接废掉这张参考图
+    if (/^(heic|heix|hevc|hevx|mif1|msf1|heim|heis|hevm|hevs)/i.test(brand)) return "heic"
+    return "mp4"
   }
   // GIF/BMP 也在站点接受的图片类型里，裸 base64 同样要能认出来
   if (data.length >= 6 && data.toString("ascii", 0, 3) === "GIF") return "gif"
@@ -107,11 +113,15 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
     const onAbort = () => request.destroy(new DesignError("素材上传已取消", { code: "ABORTED" }))
     signal?.addEventListener("abort", onAbort, { once: true })
     request.setTimeout(timeoutMs, () => request.destroy(new DesignError("素材上传超时", { code: "TIMEOUT", retryable: true })))
+    // request.setTimeout 是「socket 连上之后」的 idle 语义，连接建立/TLS 握手挂死它管不到；
+    // 外层独立计时器兜住整个上传生命周期（audit-109 P3-5）
+    const guard = setTimeout(() => request.destroy(new DesignError("素材上传超时", { code: "TIMEOUT", retryable: true })), timeoutMs)
     request.on("error", (error) => {
+      clearTimeout(guard)
       signal?.removeEventListener("abort", onAbort)
       reject(error instanceof DesignError ? error : new DesignError(`素材上传失败：${error.message}`, { code: "NETWORK", retryable: true }))
     })
-    request.on("close", () => signal?.removeEventListener("abort", onAbort))
+    request.on("close", () => { clearTimeout(guard); signal?.removeEventListener("abort", onAbort) })
     request.end(payload)
   })
 }
@@ -123,8 +133,9 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } 
   if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs, httpFetch })
   const text = String(source ?? "").trim()
   if (!text) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
-  const dataUrl = /^data:([^;]+);base64,(.*)$/is.exec(text)
-  if (dataUrl) return { bytes: decodeBase64(dataUrl[2]), mime: dataUrl[1] }
+  const dataUrl = /^data:([^,]*?);base64,(.*)$/is.exec(text)
+  // mime 取第一个参数前的部分：data:image/png;charset=utf-8;base64,… 也要认（audit-109 P3-4）
+  if (dataUrl) return { bytes: assertNotTruncated(decodeBase64(dataUrl[2])), mime: dataUrl[1].split(";")[0].trim() }
   if (/^https?:\/\//i.test(text)) {
     // 外部 CDN 挂死不能把生成请求永久挂起；外部 401/404 是素材问题，不是堆友登录态，
     // 所以错误不带外部 status（否则 errorResponse 原样保留 401，宿主会摘掉整个账号）。
@@ -142,16 +153,32 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } 
     return { bytes: Buffer.from(await response.arrayBuffer()), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）
-  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) return { bytes: decodeBase64(text), mime: "" }
+  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) return { bytes: assertNotTruncated(decodeBase64(text)), mime: "" }
   throw new DesignError("参考素材只支持 http(s) URL、data URL 或 base64", { code: "EMPTY_MEDIA" })
 }
 
-/** Buffer.from 会静默忽略非法字符，解出半张图传给站点只会得到莫名其妙的失败。 */
+/** Buffer.from 会静默忽略非法字符、错位的截断也能解出半张图；重编码比对（去 padding 后）挡住损坏。 */
 function decodeBase64(text) {
   const clean = String(text ?? "").replace(/\s+/g, "")
   const bytes = Buffer.from(clean, "base64")
-  if (!bytes.length || bytes.length * 4 < clean.length - 2) {
+  const roundTrip = bytes.toString("base64").replace(/=+$/, "")
+  const expected = clean.replace(/=+$/, "")
+  if (!bytes.length || roundTrip !== expected) {
     throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+  }
+  return bytes
+}
+
+/** 4 字符整倍数的截断仍是合法 base64，重编码比对查不出；用格式收尾标记兜底（PNG IEND / JPEG FFD9）。 */
+function assertNotTruncated(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes.toString("ascii", 1, 4) === "PNG") {
+    if (bytes.length < 12 || bytes.toString("ascii", bytes.length - 8, bytes.length - 4) !== "IEND") {
+      throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+    }
+  } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+      throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+    }
   }
   return bytes
 }
@@ -197,7 +224,14 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
     throw new DesignError(`素材上传失败 ${put.status}`, { code: "ASSET_UPLOAD_FAILED", status: put.status, retryable: put.status >= 500 })
   }
 
-  const confirmed = await request(credential, API.assetConfirm, { method: "POST", body: { fileId }, signal, retries: 0 })
+  // confirm 失败时站点已留有素材（无删除端点）：把 fileId 带进错误 payload，便于排查/手工清理
+  let confirmed
+  try {
+    confirmed = await request(credential, API.assetConfirm, { method: "POST", body: { fileId }, signal, retries: 0 })
+  } catch (error) {
+    if (error instanceof DesignError) error.payload = { ...(error.payload ?? {}), orphanFileId: fileId }
+    throw error
+  }
   const finalId = confirmed?.fileId ?? fileId
   return { fileId: finalId, url: confirmed?.url ?? null, name }
 }

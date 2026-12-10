@@ -75,3 +75,26 @@ test("aggregateChat 乱序/缺 index 的 tool_calls 分片压实成稠密数组�
   assert.ok(calls.every(Boolean), "不允许稀疏槽位")
   assert.equal(JSON.stringify(calls).includes("null"), false)
 })
+
+test("aggregateChat n>1：按 choice.index 分桶，其余分支不静默丢（audit-109 P3-9）", () => {
+  const out = aggregateChat([
+    { id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "A" } }, { index: 1, delta: { role: "assistant", content: "B" } }] },
+    { id: "c1", choices: [{ index: 1, delta: { content: "2" }, finish_reason: "stop" }, { index: 0, delta: { content: "1" }, finish_reason: "stop" }] },
+  ])
+  assert.equal(out.choices.length, 2)
+  assert.equal(out.choices[0].index, 0)
+  assert.equal(out.choices[0].message.content, "A1")
+  assert.equal(out.choices[1].index, 1)
+  assert.equal(out.choices[1].message.content, "B2")
+  assert.equal(out.choices[1].finish_reason, "stop")
+})
+
+test("aggregateChat 工具名：上游每帧重复全量 name 不拼成双份（audit-109 P3-13）", () => {
+  const out = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "get_weather", arguments: '{"ci' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "get_weather", arguments: 'ty":"BJ"}' } }] } }] },
+  ])
+  const call = out.choices[0].message.tool_calls[0]
+  assert.equal(call.function.name, "get_weather")
+  assert.equal(call.function.arguments, '{"city":"BJ"}')
+})

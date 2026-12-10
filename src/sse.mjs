@@ -41,14 +41,20 @@ function normalizeFinish(reason) {
   return reason ?? null
 }
 
-/** 把一串 chunk（或一条裸 JSON）聚合成非流式的 chat.completion。 */
+/** 把一串 chunk（或一条裸 JSON）聚合成非流式的 chat.completion。
+ *  按 choice.index 分桶：n>1 时其余分支不能静默丢（audit-109 P3-9）。 */
 export function aggregateChat(chunks, { model } = {}) {
   const output = {
     id: "",
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model: model ?? "",
-    choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: null }],
+    choices: [],
+  }
+  const byIndex = new Map()
+  const choiceAt = (index) => {
+    if (!byIndex.has(index)) byIndex.set(index, { index, message: { role: "assistant", content: "" }, finish_reason: null })
+    return byIndex.get(index)
   }
   for (const chunk of chunks) {
     if (!chunk || typeof chunk !== "object") continue
@@ -56,33 +62,48 @@ export function aggregateChat(chunks, { model } = {}) {
     if (chunk.created) output.created = Number(chunk.created) || output.created
     if (chunk.model) output.model = String(chunk.model)
     if (chunk.usage) output.usage = chunk.usage
-    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null
-    if (!choice) continue
-    const delta = choice.delta ?? choice.message ?? {}
-    const message = output.choices[0].message
-    if (delta.role) message.role = String(delta.role)
-    if (typeof delta.content === "string") message.content += delta.content
-    if (typeof delta.reasoning_content === "string") message.reasoning_content = (message.reasoning_content ?? "") + delta.reasoning_content
-    // 工具调用是按 index 分片下发的，必须拼起来；丢掉它等于把声明的 toolcall 能力作废。
-    if (Array.isArray(delta.tool_calls)) {
-      message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
-      for (const call of delta.tool_calls) {
-        const index = Number(call?.index ?? message.tool_calls.length)
-        const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
-        if (call?.id) slot.id = String(call.id)
-        if (call?.type) slot.type = String(call.type)
-        if (call?.function?.name) slot.function.name += String(call.function.name)
-        if (typeof call?.function?.arguments === "string") slot.function.arguments += call.function.arguments
-        message.tool_calls[index] = slot
+    const list = Array.isArray(chunk.choices) ? chunk.choices : []
+    for (const choice of list) {
+      if (!choice || typeof choice !== "object") continue
+      const rawIndex = Number(choice.index ?? 0)
+      const target = choiceAt(Number.isFinite(rawIndex) ? rawIndex : 0)
+      const delta = choice.delta ?? choice.message ?? {}
+      const message = target.message
+      if (delta.role) message.role = String(delta.role)
+      if (typeof delta.content === "string") message.content += delta.content
+      if (typeof delta.reasoning_content === "string") message.reasoning_content = (message.reasoning_content ?? "") + delta.reasoning_content
+      // 工具调用是按 index 分片下发的，必须拼起来；丢掉它等于把声明的 toolcall 能力作废。
+      if (Array.isArray(delta.tool_calls)) {
+        message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+        for (const call of delta.tool_calls) {
+          const index = Number(call?.index ?? message.tool_calls.length)
+          const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
+          if (call?.id) slot.id = String(call.id)
+          if (call?.type) slot.type = String(call.type)
+          // name 有两种下发形态：真分片（"do_"+"it"）要拼接；上游每帧重复全量 name 则不能拼成双份。
+          // 新片包含已累积内容 → 覆盖（全量/累积重发）；否则按真分片拼接（audit-109 P3-13）
+          if (call?.function?.name) {
+            const piece = String(call.function.name)
+            const current = slot.function.name
+            if (!current || piece.startsWith(current)) slot.function.name = piece
+            else if (!current.startsWith(piece)) slot.function.name = current + piece
+          }
+          if (typeof call?.function?.arguments === "string") slot.function.arguments += call.function.arguments
+          message.tool_calls[index] = slot
+        }
       }
+      if (choice.finish_reason) target.finish_reason = normalizeFinish(choice.finish_reason)
     }
-    if (choice.finish_reason) output.choices[0].finish_reason = normalizeFinish(choice.finish_reason)
   }
+  output.choices = [...byIndex.values()].sort((a, b) => a.index - b.index)
+  if (!output.choices.length) output.choices = [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: null }]
   if (!output.id) output.id = `chatcmpl-${Date.now()}`
   // 分片乱序/缺 index 会留下稀疏槽位，JSON.stringify 出 [null,…]；压实成稠密数组
-  if (Array.isArray(output.choices[0].message.tool_calls)) {
-    output.choices[0].message.tool_calls = output.choices[0].message.tool_calls.filter(Boolean)
-    if (!output.choices[0].message.tool_calls.length) delete output.choices[0].message.tool_calls
+  for (const choice of output.choices) {
+    if (Array.isArray(choice.message.tool_calls)) {
+      choice.message.tool_calls = choice.message.tool_calls.filter(Boolean)
+      if (!choice.message.tool_calls.length) delete choice.message.tool_calls
+    }
   }
   return output
 }

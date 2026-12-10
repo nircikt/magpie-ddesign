@@ -1,5 +1,30 @@
 # 更新记录
 
+## 1.0.8 — 2026-12-11
+
+第六轮全面自检（独立子代理 audit-109 活代码审计 + 主会话复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。
+
+- **修 P2：用户取消后 GET 仍重发真实请求**。`sleep()` 只挂 abort 监听，signal 已 aborted 时监听永不触发，300ms 后照常重发；宿主注入 fetch 把 abort 包成普通 Error 时必现。现在 `sleep` 前置检查 + 重试分支前检查 `signal.aborted`。复现：修前取消后 fetch 次数=2，修后=1。
+- **修 P2：取消被误分类成 NETWORK/503/retryable**。catch 包装不看 `signal.aborted`，宿主会重试一个已被用户取消的请求。现在统一按 ABORTED(499) 报。
+- **修 P2：参考图跨字段不去重**。同一张图同时放 `image` 与 `image_url`（OpenAI 风格客户端常见）被算成两张：上限 1 的模型假 400，上限内重复上传两份素材。现在 `refSourcesOf` 归一化后按值去重保序（图/视频各自）。
+- **修 P2：浏览器登录 CDP `/json` 裸 fetch 无超时不可取消**。调试端口接受连接但不响应时登录循环永久停摆，浏览器窗口与临时 profile 泄漏。现在 5s 超时 + 合并调用方 signal。
+- **修 P3：HEIC/HEIF 参考图被当 mp4 视频上传**。`sniffExt` 的 ftyp 分支只认 qt/isom，heic/heix/mif1/msf1 等品牌全落 mp4。现在 HEIC 系品牌认成图片 heic，`extOf` 补 image/heic 分支。
+- **修 P3：urlencoded 字符串体被静默丢成 {}**。JSON 解不开就报「prompt 必填」，同内容 Uint8Array 体却能解析。现在按表单解（含重复键收数组），无 content-type 但形如 k=v& 也认。
+- **修 P3：multipart 丢 `seconds` 字段**。JSON 体支持、multipart 不支持，时长静默回落 5s。现在字段表补齐。
+- **修 P3：base64 截断检测形同虚设**。原长度不等式对截断恒假。现在重编码比对挡损坏/错位截断，PNG IEND / JPEG FFD9 收尾标记挡 4 字符整倍数截断（那种截断仍是合法 base64，只能靠格式收尾识破）。
+- **修 P3：data URL 带参数被拒**。`data:image/png;charset=utf-8;base64,…` 原来 EMPTY_MEDIA。现在正则放宽，mime 取首参数前部分。
+- **修 P3：ossPut 连接建立阶段不受超时约束**。`request.setTimeout` 是 socket 连上后的 idle 语义，不可路由 IP / TLS 握手挂死时 300ms 超时实测 5s 才报。现在外层独立计时器兜住整个上传生命周期（实测 400ms 超时 ~405ms 触发）。
+- **修 P3：签到进行中的并发 usage 把旧余额缓存 60s**。actionHook 只在动作开始失效一次。现在 checkin / claim-all 结束后 finally 再失效（对齐 checkinHook）。
+- **修 P3：`expiring.pointCount=0` 时卡片显示「0 个今天到期」**。现在 >0 才显示。
+- **修 P3：`aggregateChat` 只聚合 choices[0]，n>1 其余分支静默丢**。现在按 choice.index 分桶聚合。
+- **修 P3：带「· 免费N次」后缀的展示名直接 404**。`modelKnown` 拒而 `specOf` 收。现在 `apiIdOf`/`modelKnown` 先剥后缀再查，与 specOf 对齐。
+- **修 P3：工具名拼接可能翻倍**。上游若每帧重复全量 name，`+=` 拼成 `get_weatherget_weather`。现在智能合并：新片包含已累积内容则覆盖，真分片仍拼接。
+- **加固：confirm 失败素材残留可排查**。站点无删除端点，confirm 失败时把 orphanFileId 带进错误 payload。
+- **卫生：失败请求诊断日志默认静默**。原来每个失败请求都往宿主日志写一行；现在 `DDESIGN_DEBUG=1` 才打开（README 环境变量表已补）。删除 `bodyOf` 死代码与 points.mjs 无意义 catch；filesToSources 错误文案补 bmp/heic。
+- **测试卫生**：login 弱断言改 sha256 独立重算；OSS 签名测试从「只验格式」升级为对照 OSS V1 规范重算 stringToSign 签名值；`readResponseText` 看门狗补专测（导出 + 挂死流 60ms 触发）。
+- **回归**：`node --test` 从 117 个用例增至 **133 个，133 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0。
+- **未修留档**：同 apiId 的 V2V/I2V 变体规格差异（MiniMax H3 promptMax 5000/2000、Wan2.7/2.6 durations 等 5 组）需下一轮拿实时目录快照核对，本轮零真实请求未验证站点是否按 apiId 统一下发约束。
+
 ## 1.0.7 — 2026-12-11
 
 第五轮全面自检（独立子代理 audit-107 活代码审计 + 主会话复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。

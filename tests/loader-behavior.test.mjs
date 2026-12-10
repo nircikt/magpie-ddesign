@@ -5,9 +5,10 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { DDesignPlugin } from "../index.mjs"
-import { isEmptyReply, readWithIdle, upstreamErrorFromText } from "../src/auth.mjs"
+import { isEmptyReply, modelKnown, parseMediaRequest, readWithIdle, refSourcesOf, upstreamErrorFromText } from "../src/auth.mjs"
 import { bytesOf } from "../src/asset.mjs"
 import { checkVideoInput } from "../src/media.mjs"
+import { apiIdOf } from "../src/models.mjs"
 import { aggregateChat, filterSseStream } from "../src/sse.mjs"
 
 const getAuth = async () => ({ metadata: { cookie: "sid=abc", csrf: "csrf-1" } })
@@ -608,4 +609,47 @@ test("透传路径（/models）也带 cookie 与 csrf，不再按匿名透传", 
   } finally {
     stub.restore()
   }
+})
+
+test("refSourcesOf 跨字段去重：同一张图双写 image+image_url 只算一张（audit-109 P2-3）", () => {
+  const url = "https://cdn.example.com/a.png"
+  const refs = refSourcesOf({ image: url, image_url: url })
+  assert.deepEqual(refs.images, [url], "同 URL 双写必须去重，否则上限 1 的模型假 400")
+  const multi = refSourcesOf({ image: url, image_url: "https://cdn.example.com/b.png", images: [url, "https://cdn.example.com/b.png", "https://cdn.example.com/c.png"] })
+  assert.deepEqual(multi.images, [url, "https://cdn.example.com/b.png", "https://cdn.example.com/c.png"], "去重要保序")
+  const objForm = refSourcesOf({ image: { url }, image_url: url })
+  assert.deepEqual(objForm.images, [url], "{url} 对象与字符串同 URL 也要去重")
+  const videos = refSourcesOf({ reference_videos: "https://cdn.example.com/v.mp4", video: "https://cdn.example.com/v.mp4" })
+  assert.deepEqual(videos.videos, ["https://cdn.example.com/v.mp4"])
+})
+
+test("parseMediaRequest：urlencoded 字符串体不再静默丢成 {}（audit-109 P3-1）", async () => {
+  const raw = "prompt=cat&model=ddesign%2FQwen-Image%202.0%20(I2I)&n=2"
+  const withHeader = await parseMediaRequest({ headers: { "content-type": "application/x-www-form-urlencoded" }, body: raw })
+  assert.equal(withHeader.body.prompt, "cat")
+  assert.equal(withHeader.body.n, "2")
+  const noHeader = await parseMediaRequest({ body: raw })
+  assert.equal(noHeader.body.prompt, "cat", "无 content-type 但形如 k=v& 也要按表单解")
+  const repeated = await parseMediaRequest({ headers: { "content-type": "application/x-www-form-urlencoded" }, body: "prompt=x&image=a&image=b" })
+  assert.deepEqual(repeated.body.image, ["a", "b"], "重复键收成数组")
+})
+
+test("parseMediaRequest：multipart 的 seconds 字段不再丢（audit-109 P3-2）", async () => {
+  const form = new FormData()
+  form.set("prompt", "cat")
+  form.set("seconds", "10")
+  // 用真实序列化体 + 真实 boundary 头（宿主转发的就是字节 + content-type）
+  const carrier = new Response(form)
+  const bytes = new Uint8Array(await carrier.arrayBuffer())
+  const parsed = await parseMediaRequest({ headers: { "content-type": carrier.headers.get("content-type") }, body: bytes })
+  assert.equal(parsed.body.seconds, "10")
+  assert.equal(parsed.body.prompt, "cat")
+})
+
+test("带「· 免费N次」后缀的展示名：modelKnown 认识、apiIdOf 还原（audit-109 P3-10）", () => {
+  assert.equal(modelKnown("HappyWan (V2V) · 免费2次"), true)
+  assert.equal(modelKnown("ddesign/HappyWan (I2V) · 免费2次"), true)
+  assert.equal(apiIdOf("HappyWan (V2V) · 免费2次"), apiIdOf("HappyWan (V2V)"))
+  assert.equal(apiIdOf("HappyWan (I2V) · 免费2次"), apiIdOf("HappyWan (I2V)"))
+  assert.notEqual(apiIdOf("HappyWan (V2V) · 免费2次"), "HappyWan (V2V) · 免费2次", "后缀名不能原样传给站点下单")
 })

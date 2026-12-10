@@ -1,7 +1,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { DesignError, errorResponse, isModelLevelError, isSignInError, request } from "../src/http.mjs"
+import { DesignError, errorResponse, isModelLevelError, isSignInError, readResponseText, request } from "../src/http.mjs"
+import { withFetcher } from "../src/fetch-impl.mjs"
 
 async function bodyOf(response) {
   return JSON.parse(await response.text())
@@ -107,4 +108,58 @@ test("request 层：裸 429 限流信封不得标成 QUOTA_LIMIT，额度信封�
   } finally {
     globalThis.fetch = real
   }
+})
+
+test("request 取消语义：signal 已 abort 时不重发、按 ABORTED 报（注入 fetch 抛普通错误也一样）", async () => {
+  for (const method of ["GET", "POST"]) {
+    const controller = new AbortController()
+    let calls = 0
+    const credential = withFetcher({ cookie: "sid=test", csrf: "c" }, async () => {
+      calls += 1
+      controller.abort()
+      throw new TypeError("宿主注入 fetch 把 abort 包成了普通错误")
+    })
+    const error = await request(credential, "/api/point/getPoint", {
+      method,
+      body: method === "POST" ? {} : undefined,
+      signal: controller.signal,
+    }).catch((e) => e)
+    assert.ok(error instanceof DesignError)
+    assert.equal(error.code, "ABORTED", `${method} 取消必须报 ABORTED`)
+    assert.equal(calls, 1, `${method} 取消后不得重发真实请求`)
+    assert.equal((await errorResponse(error)).status, 499)
+  }
+})
+
+test("request 未取消的 GET 连接错误仍只重试一次，POST 不重试", async () => {
+  let getCalls = 0
+  const getCredential = withFetcher({ cookie: "sid=test", csrf: "c" }, async () => {
+    getCalls += 1
+    throw new TypeError("connection reset")
+  })
+  const getError = await request(getCredential, "/api/point/getPoint", {}).catch((e) => e)
+  assert.equal(getError.code, "NETWORK")
+  assert.equal(getCalls, 2, "GET 连接层错误重试一次")
+  let postCalls = 0
+  const postCredential = withFetcher({ cookie: "sid=test", csrf: "c" }, async () => {
+    postCalls += 1
+    throw new TypeError("connection reset")
+  })
+  const postError = await request(postCredential, "/api/asset/assetCreate", { method: "POST", body: {} }).catch((e) => e)
+  assert.equal(postError.code, "NETWORK")
+  assert.equal(postCalls, 1, "POST 绝不重试")
+})
+
+test("readResponseText 空闲看门狗：首字节后上游挂死按 TIMEOUT 报错，不永久等", async () => {
+  const stalled = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"partial":'))
+      // 之后永不 enqueue 也不 close：模拟首字节后挂死
+    },
+  }), { status: 200 })
+  const started = Date.now()
+  const error = await readResponseText(stalled, 60).catch((e) => e)
+  assert.ok(error instanceof DesignError)
+  assert.equal(error.code, "TIMEOUT")
+  assert.ok(Date.now() - started < 2000, "看门狗必须及时触发")
 })

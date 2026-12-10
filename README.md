@@ -9,7 +9,7 @@
 | 登录 | 浏览器登录（手机号 / 扫码），或直接粘贴 Cookie；多账号互不覆盖 |
 | 对话 | OpenAI 兼容的 `/api/agent/v1/chat/completions`，流式与非流式都支持，图片输入随模型能力 |
 | 图片生成 | `/images/generations`，支持 `n`、`size`，按模型自己的白名单纠偏清晰度/比例/张数；`image` / `images` 传参考图（自动上传成站内素材后走图生图） |
-| 视频生成 | 插件 loader 接 `/videos/generations`，支持 `duration`、`size`；`image` 传首帧、`last_frame_image` 传尾帧、`reference_images` 传参考图/参考视频，自动按模型分组传 I2V / V2V。注意：宿主公开的 `/v1/videos/generations` 不存在，`/v1/videos` 当前只认内置视频供应商（见下方「已知限制」） |
+| 视频生成 | 插件 loader 接 `/videos/generations`，支持 `duration`、`size`；`image` 传首帧、`last_frame_image` 传尾帧、`reference_images` 传参考图、`reference_videos` 传参考视频，自动按模型分组传 I2V / V2V。注意：宿主公开的 `/v1/videos/generations` 不存在，`/v1/videos` 当前只认内置视频供应商（见下方「已知限制」） |
 | 每日签到 | 每天签到领 80 堆豆，签到结果写进 magpie 的签到记录 |
 | 任务 / 活动 | 读取站内任务列表，一键领取已达成任务的堆豆；活动页一键打开 |
 | 用量卡片 | 剩余堆豆、今日到期、可领任务数，四个按钮：每日签到 / 领取任务与签到奖励 / 打开活动页 / 刷新堆豆 |
@@ -43,7 +43,7 @@
 
 ### 签到堆豆即可覆盖的文本模型
 
-每天签到送 80 堆豆。下面这些模型站内单价较低（入价 0.14–1 / 出价 0.47–4 堆豆 / 千 token 量级），**签到一天够用几十万 token**：
+每天签到送 80 堆豆。下面这些模型站内单价较低（入价 0.15–1 / 出价 0.47–4 堆豆 / 千 token 量级），**签到一天够用几十万 token**：
 
 | 模型 | 上下文 | 输出 | 推理 | 视觉 | 工具 |
 |---|---:|---:|---|---|---|
@@ -129,6 +129,7 @@ magpie plugin add github:nircikt/magpie-ddesign
 |---|---|
 | `DDESIGN_BROWSER` | 指定浏览器可执行文件路径 |
 | `DDESIGN_LOGIN_TIMEOUT_MS` | 登录等待时间，默认 5 分钟，最多 15 分钟 |
+| `DDESIGN_DEBUG` | 设为 `1` 时把失败请求的诊断行（路径/状态码/业务码，不含凭据）写进宿主日志 |
 
 ## 签到与任务
 
@@ -164,9 +165,13 @@ src/browser-login.mjs    浏览器登录（CDP 读 Cookie）
 src/points.mjs           堆豆 / 任务 / 流水
 src/media.mjs            图片与视频生成、轮询
 src/http.mjs             站内 HTTP 客户端（超时、重试、错误码）
+src/asset.mjs            参考素材上传（OSS 直传、magic bytes 识别）
+src/sse.mjs              SSE 解析 / 过滤 / 聚合
+src/fetch-impl.mjs       宿主注入 fetch 的实例级出口
 src/credential.mjs       登录态解析、账号 id
 src/hooks.mjs            provider 与模型注册
-tests/                   117 个用例：契约、任务、媒体、登录、行为层
+scripts/check.mjs        交付自检（契约 / 行为 / 卫生，70 项断言）
+tests/                   133 个用例：契约、任务、媒体、登录、行为层
 ```
 
 ## License
