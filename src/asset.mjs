@@ -65,8 +65,12 @@ export function ossUrl({ bucket, region, key }) {
  * OSS 直传。刻意用 node:https 而不是 fetch：宿主环境带着 HTTPS_PROXY，
  * 走 fetch 会把直传请求塞进代理，代理对 aliyuncs 常把连接掐掉（实测 ECONNRESET）。
  */
-export function ossPut(url, headers, body, { timeoutMs = 60_000 } = {}) {
+export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DesignError("素材上传已取消", { code: "ABORTED" }))
+      return
+    }
     const target = new URL(url)
     const payload = Buffer.isBuffer(body) ? body : Buffer.from(body)
     const request = https.request({
@@ -80,8 +84,14 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000 } = {}) {
       response.on("data", (chunk) => chunks.push(chunk))
       response.on("end", () => resolve({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8").slice(0, 300) }))
     })
+    const onAbort = () => request.destroy(new DesignError("素材上传已取消", { code: "ABORTED" }))
+    signal?.addEventListener("abort", onAbort, { once: true })
     request.setTimeout(timeoutMs, () => request.destroy(new DesignError("素材上传超时", { code: "TIMEOUT", retryable: true })))
-    request.on("error", (error) => reject(error instanceof DesignError ? error : new DesignError(`素材上传失败：${error.message}`, { code: "NETWORK", retryable: true })))
+    request.on("error", (error) => {
+      signal?.removeEventListener("abort", onAbort)
+      reject(error instanceof DesignError ? error : new DesignError(`素材上传失败：${error.message}`, { code: "NETWORK", retryable: true }))
+    })
+    request.on("close", () => signal?.removeEventListener("abort", onAbort))
     request.end(payload)
   })
 }
@@ -92,15 +102,25 @@ export async function bytesOf(source, { signal } = {}) {
   const text = String(source ?? "").trim()
   if (!text) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const dataUrl = /^data:([^;]+);base64,(.*)$/is.exec(text)
-  if (dataUrl) return { bytes: Buffer.from(dataUrl[2], "base64"), mime: dataUrl[1] }
+  if (dataUrl) return { bytes: decodeBase64(dataUrl[2]), mime: dataUrl[1] }
   if (/^https?:\/\//i.test(text)) {
     const response = await fetch(text, { signal })
     if (!response.ok) throw new DesignError(`参考素材下载失败 ${response.status}`, { code: "MEDIA_FETCH_FAILED", status: response.status })
     return { bytes: Buffer.from(await response.arrayBuffer()), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）
-  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) return { bytes: Buffer.from(text.replace(/\s+/g, ""), "base64"), mime: "" }
+  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) return { bytes: decodeBase64(text), mime: "" }
   throw new DesignError("参考素材只支持 http(s) URL、data URL 或 base64", { code: "EMPTY_MEDIA" })
+}
+
+/** Buffer.from 会静默忽略非法字符，解出半张图传给站点只会得到莫名其妙的失败。 */
+function decodeBase64(text) {
+  const clean = String(text ?? "").replace(/\s+/g, "")
+  const bytes = Buffer.from(clean, "base64")
+  if (!bytes.length || bytes.length * 4 < clean.length - 2) {
+    throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+  }
+  return bytes
 }
 
 /**
@@ -114,7 +134,8 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
   const name = assertMediaName(fileName && /\.[a-z0-9]+$/i.test(fileName) ? fileName : `reference-${Date.now()}.${ext}`)
   const contentType = mime && mime !== "application/octet-stream" ? mime : mimeOf(ext)
 
-  const created = await request(credential, API.assetCreate, { method: "POST", body: { fileName: name }, signal, retries: 1 })
+  // 建单/确认都是 POST：重发会重复建单（站点会留一堆空素材），只发一次
+  const created = await request(credential, API.assetCreate, { method: "POST", body: { fileName: name }, signal, retries: 0 })
   const fileId = created?.fileId
   const granted = created?.accessKeyId
   if (!fileId || !granted) throw new DesignError("素材创建失败：站点没有返回上传凭证", { code: "ASSET_CREATE_FAILED", payload: created })
@@ -137,12 +158,12 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
       body: bytes,
       signal,
     }).then((response) => ({ status: response.status, ok: response.ok }))
-    : await ossPut(ossUrl({ bucket: created.bucket, region: created.region, key: created.key }), { date, "content-type": contentType, ...(created.stsToken ? { "x-oss-security-token": created.stsToken } : {}), authorization }, bytes)
+    : await ossPut(ossUrl({ bucket: created.bucket, region: created.region, key: created.key }), { date, "content-type": contentType, ...(created.stsToken ? { "x-oss-security-token": created.stsToken } : {}), authorization }, bytes, { signal })
   if (!(put.status >= 200 && put.status < 300)) {
     throw new DesignError(`素材上传失败 ${put.status}`, { code: "ASSET_UPLOAD_FAILED", status: put.status, retryable: put.status >= 500 })
   }
 
-  const confirmed = await request(credential, API.assetConfirm, { method: "POST", body: { fileId }, signal, retries: 1 })
+  const confirmed = await request(credential, API.assetConfirm, { method: "POST", body: { fileId }, signal, retries: 0 })
   const finalId = confirmed?.fileId ?? fileId
   return { fileId: finalId, url: confirmed?.url ?? null, name }
 }

@@ -51,7 +51,10 @@ function sleep(ms, signal) {
  */
 export async function request(credential, path, { method, body, signal, timeoutMs = 30_000, retries = 1, origin = WEB_BASE } = {}) {
   if (!credential?.cookie) throw new DesignError("堆友登录态缺失", { code: "NO_COOKIE" })
+  if (signal?.aborted) throw new DesignError("请求已取消", { code: "ABORTED" })
   const verb = method ?? (body === undefined ? "GET" : "POST")
+  // 只有幂等的读接口才值得重发：POST 重试会重复建单/重复扣豆。
+  const canRetryVerb = verb === "GET" || verb === "HEAD"
   let attempt = 0
   for (;;) {
     attempt += 1
@@ -89,11 +92,13 @@ export async function request(credential, path, { method, body, signal, timeoutM
         throw new DesignError("堆友登录已失效，请重新登录", { code: "SIGN_IN_REQUIRED", status: response.status, payload })
       }
       if (payload?.success === false) {
+        // 站点常把「额度用完」放在 HTTP 200 的信封里；不翻成 429 的话网关会当成普通故障指数重试。
+        const exhausted = creditExhausted(payload, response.status)
         throw new DesignError(payload.detailMessage || payload.message || "堆友接口返回失败", {
-          code: payload.code ?? null,
-          status: response.status,
+          code: exhausted ? "QUOTA_LIMIT" : payload.code ?? null,
+          status: exhausted ? 429 : response.status,
           payload,
-          retryable: isRetryable(response.status),
+          retryable: exhausted ? false : isRetryable(response.status),
         })
       }
       if (!response.ok) {
@@ -103,7 +108,7 @@ export async function request(credential, path, { method, body, signal, timeoutM
       return payload.data ?? null
     } catch (error) {
       const retryable = error instanceof DesignError ? error.retryable : true
-      if (attempt <= retries && retryable) {
+      if (canRetryVerb && attempt <= retries && retryable) {
         await sleep(300 * attempt, signal)
         continue
       }
@@ -123,6 +128,18 @@ export async function request(credential, path, { method, body, signal, timeoutM
 //   - 其它：上游故障，502/503
 const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_FOUND", "NO_PERMISSION", "MODEL_OFFLINE"])
 const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST"])
+const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
+const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
+const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
+
+/** HTTP 200 信封里的额度类失败，也要当成 429 处理。 */
+function creditExhausted(payload, status) {
+  if (status === 429 || status === 402) return true
+  const code = String(payload?.code ?? "")
+  if (QUOTA_CODES.has(code)) return true
+  const message = String(payload?.message ?? payload?.detailMessage ?? "")
+  return CREDIT_WORDS.test(message)
+}
 
 /** 给 agent 的错误体：状态码按错误性质分层，body 保持 OpenAI 形状。 */
 export function errorResponse(error, fallbackMessage = "堆友接口暂时不可用") {
@@ -137,9 +154,16 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE") {
     status = 401
     type = "authentication_error"
-  } else if (REQUEST_CODES.has(code)) {
+  } else if (REQUEST_CODES.has(code) || RETRYABLE_ACTIONS.has(code)) {
     status = 400
     type = "invalid_request_error"
+  } else if (code === "NO_PUBLIC_ID" || code === "TASK_EMPTY") {
+    status = 502
+    type = "upstream_error"
+  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED") {
+    // 任务已经提交（堆豆已经扣了），绝不能给个让宿主重试的状态码
+    status = 504
+    type = "upstream_error"
   } else if (code === "ABORTED") {
     status = 499
     type = "cancelled"
@@ -149,8 +173,6 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (MODEL_CODES.has(code)) {
     status = 404
     type = "model_not_found"
-  } else if (design?.retryable && status !== 429) {
-    status = 502
   }
   // 额度类错误必须同时命中 creditWords + brokeWords，网关才不会按 failRate 指数重试
   const body = { error: { type, code, message } }
@@ -158,7 +180,11 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
     body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`
     body.error.credit = "exhausted"
   }
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
+  const headers = { "content-type": "application/json" }
+  if (status === 429) headers["retry-after"] = "60"
+  // 网络/超时不是账号问题，标 kept 免得宿主把账号摘掉
+  if (status === 503) headers["x-magpie-sign-in"] = "kept"
+  return new Response(JSON.stringify(body), { status, headers })
 }
 
 /** 登录失效不需要给 agent 看细节，用量卡片直接标 expired。 */

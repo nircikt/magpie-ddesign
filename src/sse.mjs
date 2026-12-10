@@ -63,6 +63,19 @@ export function aggregateChat(chunks, { model } = {}) {
     if (delta.role) message.role = String(delta.role)
     if (typeof delta.content === "string") message.content += delta.content
     if (typeof delta.reasoning_content === "string") message.reasoning_content = (message.reasoning_content ?? "") + delta.reasoning_content
+    // 工具调用是按 index 分片下发的，必须拼起来；丢掉它等于把声明的 toolcall 能力作废。
+    if (Array.isArray(delta.tool_calls)) {
+      message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+      for (const call of delta.tool_calls) {
+        const index = Number(call?.index ?? message.tool_calls.length)
+        const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
+        if (call?.id) slot.id = String(call.id)
+        if (call?.type) slot.type = String(call.type)
+        if (call?.function?.name) slot.function.name += String(call.function.name)
+        if (typeof call?.function?.arguments === "string") slot.function.arguments += call.function.arguments
+        message.tool_calls[index] = slot
+      }
+    }
     if (choice.finish_reason) output.choices[0].finish_reason = normalizeFinish(choice.finish_reason)
   }
   if (!output.id) output.id = `chatcmpl-${Date.now()}`
@@ -80,7 +93,10 @@ export function readChatPayload(text) {
   return parseSse(trimmed)
 }
 
-/** 过滤 SSE 流里的 `event:meta` 事件，只把 message 事件交给宿主。 */
+/** 只跳过确知没有内容的事件名；`error` 之类要放行，否则错误信息会在流里凭空消失。 */
+const IGNORED_EVENTS = new Set(["meta", "ping", "heartbeat", "keep-alive", "keepalive"])
+
+/** 过滤 SSE 流里没有正文的事件（meta/ping），其余原样交给宿主。 */
 export function filterSseStream(body) {
   if (!body) return body
   const decoder = new TextDecoder()
@@ -96,7 +112,7 @@ export function filterSseStream(body) {
         buffer = buffer.slice(index + 1)
         const trimmed = line.replace(/\r?\n$/, "")
         if (trimmed.startsWith("event:")) {
-          skipping = trimmed.slice(6).trim() !== "message"
+          skipping = IGNORED_EVENTS.has(trimmed.slice(6).trim().toLowerCase())
           continue
         }
         if (trimmed === "") {

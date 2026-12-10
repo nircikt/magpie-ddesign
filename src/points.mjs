@@ -60,6 +60,12 @@ export async function claimDaily(credential, { signal } = {}) {
   return { state: claimed.granted ? "claimed" : "not_granted", task, tasks, credit: claimed.pointCount }
 }
 
+/** 这些错误不该被「单个任务失败不打断」吞掉。 */
+function isFatalClaimError(error) {
+  const code = String(error?.code ?? "")
+  return code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE" || code === "ABORTED" || code === "NETWORK" || code === "TIMEOUT" || error?.status === 401
+}
+
 /**
  * 领取全部可领任务：每日登录 + 所有未完成的基础任务。
  * 问卷/体验/认证类任务没做过时，服务端给 givePoint=false，不会多拿。
@@ -85,8 +91,10 @@ export async function claimAll(credential, { signal, tasks } = {}) {
         credit += result.pointCount
         granted.push(task.name || task.actionType)
       }
-    } catch {
-      // 单个任务失败不打断整轮，下一次再试
+    } catch (error) {
+      // 只吞「这个任务不可领」；登录失效/取消/网络必须上抛，
+      // 否则签到会把「登录过期」报成「今天已签到」。
+      if (isFatalClaimError(error)) throw error
     }
   }
   return { granted, credit }

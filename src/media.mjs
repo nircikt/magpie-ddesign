@@ -9,7 +9,12 @@ export const IMAGE_RATIOS = ["16_9", "4_3", "3_2", "1_1", "2_3", "3_4", "9_16"]
 export const IMAGE_CLARITIES = ["1K", "2K", "4K"]
 export const VIDEO_CLARITIES = ["480P", "720P", "1080P"]
 
-const FAILED_STATUS = ["FAIL", "FAILED", "TIMEOUT"]
+// 站点只用 SUCCEED/FINISHED，但近义词和大小写一变就永不完成，这里放宽。
+const DONE_STATES = ["FINISHED", "SUCCESS", "SUCCEED", "SUCCEEDED", "COMPLETED", "DONE"]
+const DONE_STATUS = ["SUCCEED", "SUCCESS", "SUCCEEDED", "FINISHED", "COMPLETED", "DONE"]
+const FAILED_STATES = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
+const FAILED_STATUS = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
+const upper = (value) => String(value ?? "").trim().toUpperCase()
 
 /** 表格里常见的 size 写法 -> {width,height}；兼容 "1024x1024"、"1024*1024"、"1024X1024"。 */
 export function parseSize(size) {
@@ -87,13 +92,18 @@ export function assetUrl(key) {
 }
 
 export function normalizeTask(record) {
-  const works = (record?.worksItems ?? record?.results ?? []).map(normalizeWorks).filter((item) => item.url)
-  const failed = record?.state === "FAILED" || FAILED_STATUS.includes(record?.status)
+  const rawWorks = record?.worksItems ?? record?.results ?? record?.works
+  const works = (Array.isArray(rawWorks) ? rawWorks : []).map(normalizeWorks).filter((item) => item.url)
+  const state = upper(record?.state)
+  const status = upper(record?.status)
+  const failed = FAILED_STATES.includes(state) || FAILED_STATUS.includes(status)
+  const doneFlags = [state ? DONE_STATES.includes(state) : null, status ? DONE_STATUS.includes(status) : null].filter((flag) => flag !== null)
   return {
     publicId: record?.publicId ?? null,
     state: record?.state ?? null,
     status: record?.status ?? null,
-    done: record?.state === "FINISHED" && record?.status === "SUCCEED",
+    // 站点偶尔只给其中一个字段；只要已知字段都指向完成就算完成，缺字段不再永远轮询到超时
+    done: !failed && doneFlags.length > 0 && doneFlags.every(Boolean),
     failed,
     costPoint: record?.costPoint ?? null,
     works,
@@ -146,7 +156,7 @@ export function pickRatio(allowed, wanted) {
   return best
 }
 
-const CLARITY_ORDER = ["480P", "720P", "1080P", "1K", "2K", "4K"]
+const CLARITY_ORDER = ["480P", "720P", "768P", "1080P", "1K", "2K", "4K"]
 
 /** 清晰度：在合法值里找数值最接近的（1K/2K/4K 与 480P/720P/1080P 各自成序列）。 */
 export function pickClarity(allowed, wanted) {
@@ -176,7 +186,8 @@ export function pickCount(allowed, wanted) {
     const delta = Math.abs(item - value)
     const bestDelta = Math.abs(best - value)
     if (delta < bestDelta) return item
-    if (delta === bestDelta && item > best) return item
+    // 平局取小的：多一张就多一份钱，宁可少给不要多扣。
+    if (delta === bestDelta && item < best) return item
     return best
   }, list[0])
 }
@@ -201,7 +212,7 @@ export function findMediaModel(groups, apiId) {
 
 /** 目录拿不到尺寸表时的兜底：按清晰度基准 + 比例推算，保证 width/height 与 clarity 不打架。 */
 export function estimateSize(clarity, ratio) {
-  const base = { "480P": 854, "720P": 1280, "1080P": 1920, "1K": 1024, "2K": 2048, "4K": 4096 }[String(clarity ?? "").toUpperCase()]
+  const base = { "480P": 854, "720P": 1280, "768P": 1366, "1080P": 1920, "1K": 1024, "2K": 2048, "4K": 4096 }[String(clarity ?? "").toUpperCase()]
   if (!base) return null
   const [w, h] = String(ratio ?? "1_1").split("_").map(Number)
   if (!w || !h) return { width: base, height: base }
@@ -209,13 +220,19 @@ export function estimateSize(clarity, ratio) {
   return w >= h ? { width: base, height: short } : { width: short, height: base }
 }
 
-/** 按展示名精确定位表项：同一个 apiId 会同时有 I2V/V2V 两个变体，只能靠名字区分。 */
+/**
+ * 按模型定位表项：同一个 apiId 会同时有 I2V/V2V 两个变体，只能靠名字区分。
+ * 宿主传进来的是**展示 id**（`HappyWan (I2V)`），而免费模型的 `name` 带「· 免费N次」后缀，
+ * 所以必须 id 优先、name 其次、前缀兜底——顺序反了会让 7 条免费 I2V 全落到 V2V 规格。
+ */
 export function specOf(apiId, modelName) {
-  const name = String(modelName ?? "")
-  if (name) {
-    const exact = MEDIA_MODELS.find((item) => item.name === name)
-    if (exact) return exact
-    const loose = MEDIA_MODELS.find((item) => item.apiId === apiId && name.includes(item.name))
+  const wanted = String(modelName ?? "").replace(/^[^/]*\//, "").split("::")[0]
+  if (wanted) {
+    const byId = MEDIA_MODELS.find((item) => item.id === wanted)
+    if (byId) return byId
+    const byName = MEDIA_MODELS.find((item) => item.name === wanted)
+    if (byName) return byName
+    const loose = MEDIA_MODELS.find((item) => item.apiId === apiId && (item.name.startsWith(wanted) || wanted.startsWith(item.name)))
     if (loose) return loose
   }
   return MEDIA_BY_API_ID.get(apiId) ?? null
@@ -262,6 +279,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
     retries: 0,
     timeoutMs: 60_000,
   })
+  if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
   return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, count, width: dims.width, height: dims.height, refs: refs.length }, raw: data }
 }
 
@@ -271,6 +289,17 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
  */
 export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], firstFrame, lastFrame, signal } = {}) {
   const spec = specOf(apiId, model)
+  // I2V 模型没有首帧就是坏单：站点要么直接失败，要么白扣一次额度。
+  if (spec?.group === "I2V" && !firstFrame) {
+    throw new DesignError("这个模型要先传首帧图（image / first_frame_image）", { code: "MISSING_FIRST_FRAME", status: 400 })
+  }
+  if (lastFrame && !firstFrame) throw new DesignError("尾帧必须和首帧一起传", { code: "MISSING_FIRST_FRAME", status: 400 })
+  if (firstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
+  if (lastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
+  const refCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
+  if (refs.length > refCap) {
+    throw new DesignError(`这个模型最多带 ${refCap} 张参考图，收到 ${refs.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
   const parsed = parseSize(size)
   const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "16_9")
   const chosenClarity = pickClarity(spec?.resolutions, clarity ?? "720P")
@@ -291,7 +320,8 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
   for (const fileId of refs) picFiles.push({ fileId })
   if (picFiles.length) body.picFiles = picFiles
   if (lastFrame) body.lastFrameFiles = [{ fileId: lastFrame }]
-  const type = spec?.videoGenerateType ?? (picFiles.length ? "I2V" : null)
+  // 表外模型不猜分组：猜错就是发一张必失败的单。
+  const type = spec?.videoGenerateType ?? null
   if (type) body.videoGenerateType = type
   const data = await request(credential, API.generateVideo, {
     method: "POST",
@@ -300,6 +330,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
     retries: 0,
     timeoutMs: 60_000,
   })
+  if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
   return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, duration: chosenDuration, type: type ?? "T2V", refs: picFiles.length }, raw: data }
 }
 
@@ -309,11 +340,15 @@ export async function taskDetail(credential, publicId, { signal } = {}) {
 }
 
 export async function waitForTask(credential, publicId, { intervalMs = 2500, timeoutMs = 600_000, signal } = {}) {
+  if (!publicId) throw new DesignError("没有任务 id，无法等待生成结果", { code: "NO_PUBLIC_ID", status: 502 })
   const started = Date.now()
   for (;;) {
     if (signal?.aborted) throw new DesignError("生成任务已取消", { code: "ABORTED" })
     const task = await taskDetail(credential, publicId, { signal })
-    if (task.done) return task
+    if (task.done) {
+      if (!task.works.length) throw new DesignError("生成完成但没有产物", { code: "TASK_EMPTY", status: 502, payload: task })
+      return task
+    }
     if (task.failed) throw new DesignError(`生成失败：${publicId}`, { code: "TASK_FAILED", payload: task })
     if (Date.now() - started > timeoutMs) throw new DesignError(`生成超时：${publicId}`, { code: "TASK_TIMEOUT", payload: task })
     await new Promise((resolve) => setTimeout(resolve, intervalMs))

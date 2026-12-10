@@ -470,6 +470,34 @@ await section("8/8 无 node_modules 依赖（导入只能是 node: 或相对路�
   )
 })
 
+// ────────────────────────────── 9 行为层：真的把测试跑一遍 ──────────────────────────────
+// 前面 8 组都只验形状。上游 5xx 被吞成 200 空回复那种 bug 形状是全对的，
+// 所以这里必须真跑 tests/：hook 打桩、fetch 打桩，跑不过就不许发版。
+group("9 行为层：node --test")
+{
+  const { spawnSync } = await import("node:child_process")
+  const testDir = join(root, "tests")
+  const files = existsSync(testDir) ? readdirSync(testDir).filter((name) => name.endsWith(".test.mjs")).sort() : []
+  check(files.length >= 8, "tests/ 至少 8 个测试文件", `实得 ${files.length} 个：${files.join(", ") || "(空)"}`)
+  const behavior = files.find((name) => name.includes("behavior"))
+  check(Boolean(behavior), "存在行为层测试（打桩 fetch 跑 loader）", `实得 ${behavior ?? "缺"}`)
+  // Windows 上 `--test tests/` 会把目录当成一个文件去 import 然后失败，所以自己列出文件传进去
+  const run = spawnSync(process.execPath, ["--test", ...files.map((name) => join("tests", name))], { cwd: root, encoding: "utf8", timeout: 300_000 })
+  const text = `${run.stdout ?? ""}\n${run.stderr ?? ""}`
+  const pick = (label) => {
+    const match = new RegExp(`[#ℹ] ${label} (\\d+)`).exec(text)
+    return match ? Number(match[1]) : null
+  }
+  const total = pick("tests")
+  const failCount = pick("fail")
+  check(
+    run.status === 0 && failCount === 0,
+    "node --test 全部通过（形状对了但行为坏了也算失败）",
+    `exit=${run.status} fail=${failCount} :: ${text.split(/\r?\n/).filter((line) => /not ok|✖/.test(line)).slice(0, 6).join(" | ")}`,
+    `共 ${total ?? "?"} 条`,
+  )
+}
+
 // ────────────────────────────── 汇总 ──────────────────────────────
 const failed = results.filter((r) => !r.ok)
 const passedCount = results.length - failed.length

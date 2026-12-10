@@ -8,8 +8,14 @@ import { apiIdOf, MEDIA_MODELS } from "../src/models.mjs"
 test("accountIdOf 优先站点 userId，多账号不会撞成同一个 id", () => {
   assert.equal(accountIdOf({ userId: "WFuLAn52LD", username: "风化的钛杯梦想豆" }, "sid=a"), "WFuLAn52LD")
   assert.equal(accountIdOf({ username: "甲" }, "sid=a"), "甲")
-  assert.equal(accountIdOf({}, "DUIYOU_UID=u-1; sid=a"), "DUIYOU_UID:u-1")
-  assert.equal(accountIdOf({}, "sid=a"), "")
+  // 兜底必须是哈希指纹：拿 Cookie 片段当 id 等于把凭据抄进账号名/日志
+  const finger = accountIdOf({}, "DUIYOU_UID=u-1; sid=a")
+  assert.match(finger, /^cookie:[0-9a-f]{16}$/)
+  assert.ok(!finger.includes("u-1"))
+  assert.equal(accountIdOf({}, "DUIYOU_UID=u-1; sid=a"), finger)
+  assert.equal(accountIdOf({}, "sid=a"), "cookie:" + accountIdOf({}, "sid=a").slice(7))
+  assert.notEqual(accountIdOf({}, "sid=a"), accountIdOf({}, "sid=b"))
+  assert.equal(accountIdOf({}, ""), "")
 })
 
 test("cookieOf 兼容浏览器 access、API key 和带 Cookie: 前缀的粘贴", () => {

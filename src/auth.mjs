@@ -9,7 +9,7 @@ import { accountIdOf, readCredential } from "./credential.mjs"
 import { errorResponse, isSignInError } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
-import { apiIdOf } from "./models.mjs"
+import { MEDIA_BY_API_ID, MEDIA_BY_ID, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, waitForTask } from "./media.mjs"
 import { uploadAssets } from "./asset.mjs"
@@ -103,7 +103,7 @@ const usageCache = new Map()
 export function usageHook() {
   return async (getAuth) => {
     const credential = readCredential(await getAuth())
-    if (!credential.cookie) return { error: "未登录堆友", signIn: "none" }
+    if (!credential.cookie) return { error: "未登录堆友" }
     const cacheKey = credential.cookie.slice(-32)
     const hit = usageCache.get(cacheKey)
     if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_FAIL_TTL_MS)) return hit.value
@@ -115,12 +115,15 @@ export function usageHook() {
         readExpiring(credential).catch(() => null),
         readRecent(credential).catch(() => null),
       ])
-      const dueToday = expiring?.pointCount ?? (recent?.pointExpireDate && Date.parse(recent.pointExpireDate) - Date.now() < 24 * 3600_000 ? recent.pointCount : null)
-      // 堆豆是钱包余额，站点没有"总额度"：不给 used（0 会被宿主当已用尽），只给 display/balance
+      // 过期时间已经过去的不能再算「今天到期」（差值是负数，直接比 <24h 会恒真）
+      const expireAt = recent?.pointExpireDate ? Date.parse(recent.pointExpireDate) : NaN
+      const dueSoon = Number.isFinite(expireAt) && expireAt > Date.now() && expireAt - Date.now() < 24 * 3600_000 ? recent.pointCount ?? null : null
+      const dueToday = expiring?.pointCount ?? dueSoon
+      // 堆豆是钱包余额，站点没有"总额度"：只给 display/balance，
+      // 连 amount 也不给——宿主见到 amount 没 limit 时会自己推算 used，反而算出"已用尽"。
       const windows = [
         {
           name: "堆豆",
-          amount: balance.amount,
           balance: balance.amount,
           unit: "堆豆",
           display: `剩余 ${balance.amount} 堆豆`,
@@ -179,6 +182,29 @@ export function refSourcesOf(body) {
     images: [...pick(body?.image), ...pick(body?.image_url), ...pick(body?.images), ...pick(body?.reference_images), ...pick(body?.init_image)],
     videos: [...pick(body?.reference_videos), ...pick(body?.video), ...pick(body?.ref_video)],
   }
+}
+
+/** 模型名是不是本站认识的：表内展示名、表内 apiId（可能自带 `/`），或站点自己的 32 位 publicId。 */
+export function modelKnown(modelId) {
+  const raw = String(modelId ?? "").split("::")[0]
+  if (!raw) return false
+  const hit = (value) => MEDIA_BY_ID.has(value) || MEDIA_BY_API_ID.has(value) || TEXT_BY_API_ID.has(value)
+  if (hit(raw)) return true
+  // 宿主会加 `<provider>/` 前缀；但 apiId 自己也可能带 `/`（moonshot/kimi-k2.7-code），所以两种都试
+  const bare = raw.replace(/^[^/]*\//, "")
+  if (bare !== raw && hit(bare)) return true
+  return /^[0-9a-f]{32}$/i.test(bare)
+}
+
+/** 打错的模型名立刻 404，别让它白跑一趟上游（实测要白等 36s 才拿到空回复）。 */
+function modelNotFound(modelId) {
+  return new Response(JSON.stringify({
+    error: {
+      type: "model_not_found",
+      code: "MODEL_NOT_FOUND",
+      message: `堆友没有「${modelId}」这个模型，可用模型见 /v1/models`,
+    },
+  }), { status: 404, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } })
 }
 
 /** 宿主会把带图的请求改成 multipart（/images/edits），这里两种体都吃。 */
@@ -241,6 +267,10 @@ export async function filesToSources(files) {
 async function handleImage(credential, init) {
   const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
+  if (!modelKnown(body.model)) return modelNotFound(body.model ?? "(空)")
+  if (body.n !== undefined && body.n !== null && body.n !== "" && Number(body.n) < 1) {
+    return new Response(JSON.stringify({ error: { type: "invalid_request", message: "n 至少是 1" } }), { status: 400, headers: { "content-type": "application/json" } })
+  }
   const apiId = apiIdOf(body.model ?? "")
   const { images } = refSourcesOf(body)
   const sources = [...images, ...(await filesToSources(files))]
@@ -263,13 +293,15 @@ async function handleImage(credential, init) {
 async function handleVideo(credential, init) {
   const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
+  if (!modelKnown(body.model)) return modelNotFound(body.model ?? "(空)")
   const apiId = apiIdOf(body.model ?? "")
   const { images, videos } = refSourcesOf(body)
   const fileSources = await filesToSources(files)
-  // 宿主用 /images/edits 那种 multipart 体时，第一个文件就是首帧
+  // 宿主用 /images/edits 那种 multipart 体时，第一个文件就是首帧。
+  // 注意不能写 `body.image ?? ...`：解析器会把缺省字段留成 `[]`，空数组是 truthy，`??` 不会短路。
   const firstFromFiles = fileSources.length ? fileSources[0] : null
-  const firstSource = body.first_frame_image ?? body.image ?? body.image_url ?? firstFromFiles ?? null
-  const lastSource = body.last_frame_image ?? null
+  const firstSource = firstMedia(body.first_frame_image, body.image, body.image_url, images[0], firstFromFiles)
+  const lastSource = firstMedia(body.last_frame_image, body.last_frame_url)
   const rest = [
     ...images.filter((item) => item !== firstSource),
     ...videos,
@@ -293,6 +325,112 @@ async function handleVideo(credential, init) {
   })
   const status = await waitForTask(credential, task.publicId, { intervalMs: 3000, timeoutMs: 900000, signal: init?.signal })
   return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: refs.length + (first ? 1 : 0) + (last ? 1 : 0) })
+}
+
+/** 从一堆候选里取第一个真正有内容的素材：空字符串、空数组、`{}` 都算没有。 */
+export function firstMedia(...candidates) {
+  for (const item of candidates) {
+    if (item == null) continue
+    if (Array.isArray(item)) {
+      const hit = firstMedia(...item)
+      if (hit) return hit
+      continue
+    }
+    if (typeof item === "string") {
+      if (item.trim()) return item
+      continue
+    }
+    if (typeof item === "object") {
+      if (typeof item.url === "string" && item.url.trim()) return item.url
+      if (item.bytes && item.bytes.length) return item
+    }
+  }
+  return null
+}
+
+/** 上游的真实失败要给宿主真实状态码，否则插件测试假 ✓、agent 拿到空回复还当成功。 */
+function chatErrorResponse(status, message) {
+  const code = status === 401 ? "sign_in_required"
+    : status === 403 ? "model_forbidden"
+      : status === 404 ? "model_not_found"
+        : status === 429 ? "rate_limited"
+          : "upstream_error"
+  const type = status === 401 ? "authentication_error"
+    : status === 403 ? "permission_error"
+      : status === 404 ? "model_not_found"
+        : status === 429 ? "rate_limit_error"
+          : "upstream_error"
+  const text = status === 429 && !/余额|欠费|充值|credit|balance/i.test(message)
+    ? `${message}（余额不足，请充值或明天再试）`
+    : message
+  const headers = { "content-type": "application/json" }
+  // 403 是「这个模型不让你用」，不是登录失效：标 kept 免得宿主把账号摘掉。
+  if (status === 403) headers["x-magpie-sign-in"] = "kept"
+  if (status === 429) headers["retry-after"] = "60"
+  if (status >= 500) headers["x-magpie-sign-in"] = "kept"
+  return new Response(JSON.stringify({ error: { type, code, message: text } }), { status, headers })
+}
+
+/** 从上游正文/SSE 首块里认出错误信封；认不出返回 null。 */
+export function upstreamErrorFromText(text) {
+  const body = String(text ?? "").trim()
+  if (!body) return null
+  const dataLines = body.split(/\r?\n/)
+    .map((line) => (/^data:/i.test(line.trim()) ? line.trim().slice(5).trim() : null))
+    .filter((line) => line != null && line !== "" && line !== "[DONE]")
+  const candidates = dataLines.length ? dataLines : [body]
+  for (const raw of candidates) {
+    let json = null
+    try { json = JSON.parse(raw) } catch { continue }
+    if (!json || typeof json !== "object") continue
+    if (Array.isArray(json.choices) && json.choices.length) return null
+    const code = Number(json.code ?? json.status ?? 0)
+    const message = json.message ?? json.msg ?? json.error?.message ?? json.error
+    const bad = Boolean(json.error) || json.success === false || (code >= 400 && code < 600)
+    if (!bad) continue
+    const status = code >= 400 && code < 600 ? code : 502
+    return chatErrorResponse(status, String(message ?? "堆友返回了错误"))
+  }
+  return null
+}
+
+/** 没有任何有效内容 = 上游的假成功（meta-only SSE 也算）。 */
+export function isEmptyReply(payload) {
+  const chunks = Array.isArray(payload) ? payload : []
+  const choices = chunks.flatMap((chunk) => (Array.isArray(chunk?.choices) ? chunk.choices : []))
+  if (!choices.length) return true
+  return choices.every((choice) => {
+    const message = choice?.message ?? choice?.delta ?? {}
+    const text = typeof message.content === "string" ? message.content : ""
+    const tools = Array.isArray(message.tool_calls) ? message.tool_calls : []
+    return !text.trim() && !tools.length
+  })
+}
+
+/** 首块已经读掉了，拼回去继续当流。 */
+function sseWithHead(head, reader) {
+  let pending = head
+  return new ReadableStream({
+    async pull(controller) {
+      if (pending) {
+        const chunk = pending
+        pending = null
+        if (chunk.value) controller.enqueue(chunk.value)
+        if (chunk.done) controller.close()
+        return
+      }
+      try {
+        const { done, value } = await reader.read()
+        if (done) { controller.close(); return }
+        if (value) controller.enqueue(value)
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
 }
 
 function jsonFromPayload(chunks, model) {
@@ -349,6 +487,7 @@ export function loaderHook() {
               parsedBody = JSON.parse(text)
               if (parsedBody?.model) {
                 requestedModel = String(parsedBody.model)
+                if (!modelKnown(requestedModel)) return modelNotFound(requestedModel)
                 parsedBody.model = apiIdOf(requestedModel)
               }
               requestBody = JSON.stringify(parsedBody)
@@ -363,24 +502,46 @@ export function loaderHook() {
             signal: init?.signal,
           })
           if (response.status === 401) {
-            return new Response(JSON.stringify({ error: { type: "authentication_error", code: "sign_in_required", message: "堆友登录已失效，请在 magpie 里重新登录。" } }), { status: 401, headers: { "content-type": "application/json" } })
+            return chatErrorResponse(401, "堆友登录已失效，请在 magpie 里重新登录。")
+          }
+          if (!response.ok) {
+            const detail = await response.text().catch(() => "")
+            return chatErrorResponse(response.status, `堆友返回 ${response.status}${detail ? `：${String(detail).slice(0, 300)}` : ""}`)
           }
           // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
           // 流式请求要过滤掉开头的 event:meta 事件，宿主才能解析。
           const ctype = String(response.headers.get("content-type") ?? "")
           if (!wantStream) {
             const text = await response.text()
+            const broken = upstreamErrorFromText(text)
+            if (broken) return broken
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            return jsonFromPayload(payload, requestedModel || parsedBody?.model)
+            const reply = jsonFromPayload(payload, requestedModel || parsedBody?.model)
+            if (isEmptyReply(payload)) {
+              return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+            }
+            return reply
           }
           if (!/text\/event-stream/i.test(ctype)) {
             const text = await response.text()
+            const broken = upstreamErrorFromText(text)
+            if (broken) return broken
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
             return sseFromPayload(payload, requestedModel || parsedBody?.model)
           }
-          return new Response(filterSseStream(response.body), {
+          // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
+          // 是就换成错误响应，别把错误当正文透传。
+          const reader = response.body.getReader()
+          const head = await reader.read()
+          const headText = head.value ? new TextDecoder().decode(head.value) : ""
+          const broken = upstreamErrorFromText(headText)
+          if (broken) {
+            await reader.cancel().catch(() => {})
+            return broken
+          }
+          return new Response(filterSseStream(sseWithHead(head, reader)), {
             status: 200,
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
           })
@@ -399,7 +560,7 @@ export function actionHook() {
   return async (getAuth, _provider, { id, signal } = {}) => {
     const credential = readCredential(await getAuth())
     if (!credential.cookie) return { message: "未登录堆友，请先登录" }
-    if (id === "activity") return { message: `活动页：${activityUrl}` }
+    if (id === "activity") return { message: "活动页已打开", url: ACTIVITY_URL }
     if (id === "refresh") {
       try {
         const [balance, expiring] = await Promise.all([readBalance(credential, { signal }), readExpiring(credential, { signal }).catch(() => null)])

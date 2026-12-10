@@ -67,3 +67,11 @@ test("normalizeTask 识别失败任务", () => {
   assert.equal(task.failed, true)
   assert.equal(task.done, false)
 })
+
+test("normalizeTask 兼容状态近义词和缺字段", () => {
+  assert.equal(normalizeTask({ state: "SUCCESS", status: "SUCCEEDED" }).done, true)
+  assert.equal(normalizeTask({ state: "FINISHED", status: null }).done, true)
+  assert.equal(normalizeTask({ state: "CANCELLED", status: null }).failed, true)
+  assert.equal(normalizeTask({ state: "PROCESSING", status: "SUCCEED" }).done, false)
+  assert.equal(normalizeTask({ worksItems: null }).works.length, 0)
+})

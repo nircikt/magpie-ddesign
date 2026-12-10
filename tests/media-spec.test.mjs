@@ -29,6 +29,9 @@ test("specOf 用展示名区分同 apiId 的 I2V / V2V 变体", () => {
   assert.ok(i2v && v2v)
   assert.equal(i2v.apiId, v2v.apiId)
   assert.equal(specOf(i2v.apiId, i2v.name).videoGenerateType, "I2V")
+  // 宿主传的是展示 id，不是带「· 免费N次」的名字——按 id 必须也命中 I2V
+  assert.equal(specOf(i2v.apiId, i2v.id).videoGenerateType, "I2V")
+  assert.equal(specOf(v2v.apiId, v2v.id).videoGenerateType, "V2V")
   assert.equal(specOf(v2v.apiId, v2v.name).videoGenerateType, "V2V")
 })
 
@@ -75,7 +78,8 @@ test("createImage 把参考图放进 picFiles", async () => {
 })
 
 test("createVideo 按模型分组给 videoGenerateType 与首尾帧字段", async () => {
-  const target = MEDIA_MODELS.find((item) => item.name === "Wan2.6 (I2V) · 免费2次")
+  // 用 id（宿主实际传的就是 id），且挑首尾帧都支持的 I2V
+  const target = MEDIA_MODELS.find((item) => item.group === "I2V" && item.firstFrame && item.lastFrame)
   const stub = stubFetch([
     ["listIntegrateModel", () => json({ success: true, data: { I2I: [], V2V: [], I2V: [] } })],
     ["integrateGenerateVideo", () => json({ success: true, data: { publicId: "pub-3" } })],
@@ -83,7 +87,7 @@ test("createVideo 按模型分组给 videoGenerateType 与首尾帧字段", asyn
   try {
     const result = await createVideo(CREDENTIAL, {
       apiId: target.apiId,
-      model: target.name,
+      model: target.id,
       prompt: "猫翻身",
       duration: 8,
       ratio: "16_9",
@@ -104,16 +108,33 @@ test("createVideo 按模型分组给 videoGenerateType 与首尾帧字段", asyn
 })
 
 test("createVideo 时长超出模型上限时夹紧", async () => {
-  const target = MEDIA_MODELS.find((item) => item.kind === "video" && item.durations.length > 0)
+  // V2V 不需要首帧
+  const target = MEDIA_MODELS.find((item) => item.group === "V2V" && item.durations.length > 0)
   const max = Math.max(...target.durations)
   const stub = stubFetch([
     ["listIntegrateModel", () => json({ success: true, data: { I2I: [], V2V: [], I2V: [] } })],
     ["integrateGenerateVideo", () => json({ success: true, data: { publicId: "pub-4" } })],
   ])
   try {
-    await createVideo(CREDENTIAL, { apiId: target.apiId, model: target.name, prompt: "猫", duration: 999 })
+    await createVideo(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "猫", duration: 999 })
     const body = stub.calls.find((call) => call.target.includes("integrateGenerateVideo")).body
     assert.equal(body.duration, max)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("I2V 模型没给首帧时直接报 MISSING_FIRST_FRAME，不发坏单", async () => {
+  const target = MEDIA_MODELS.find((item) => item.group === "I2V")
+  const stub = stubFetch([
+    ["listIntegrateModel", () => json({ success: true, data: { I2I: [], V2V: [], I2V: [] } })],
+  ])
+  try {
+    await assert.rejects(
+      () => createVideo(CREDENTIAL, { apiId: target.apiId, model: target.id, prompt: "猫" }),
+      (error) => error.code === "MISSING_FIRST_FRAME",
+    )
+    assert.equal(stub.calls.some((call) => call.target.includes("integrateGenerateVideo")), false)
   } finally {
     stub.restore()
   }

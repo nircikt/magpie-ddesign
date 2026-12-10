@@ -2,6 +2,8 @@
 // 粘贴 Cookie 登录把整段 Cookie 存在 auth.key（api 方式）。
 // 两种都从 Cookie 里兜底解析 XSRF-TOKEN，避免缺 csrf 时请求被拒。
 
+import { createHash } from "node:crypto"
+
 export function cookieOf(auth) {
   const metadata = auth?.metadata ?? {}
   const raw = [
@@ -36,7 +38,13 @@ export function csrfOf(auth, cookie) {
   const direct = String(metadata.csrf ?? metadata.xsrf ?? "").trim()
   if (direct) return direct
   const match = /(?:^|;\s*)XSRF-TOKEN=([^;]+)/.exec(cookie)
-  return match ? decodeURIComponent(match[1]) : ""
+  if (!match) return ""
+  // 坏转义（`abc%`）会让 decodeURIComponent 抛 URIError，进而把 loader/usage/action 全崩掉
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
 }
 
 export function readCredential(auth) {
@@ -54,7 +62,7 @@ export function accountLabelOf(auth) {
   return String(metadata.username || metadata.nickname || auth?.accountId || "").trim()
 }
 
-/** 稳定账号 id：站点 userId > accountId > Cookie 指纹，避免所有账号都叫“堆友”时互相覆盖。 */
+/** 稳定账号 id：站点 userId > accountId > Cookie 指纹（不能拿 Cookie 片段，那是凭据）。 */
 export function accountIdOf(user, cookie) {
   for (const value of [user?.userId, user?.uid, user?.id, user?.accountId, user?.memberId]) {
     const text = String(value ?? "").trim()
@@ -62,9 +70,6 @@ export function accountIdOf(user, cookie) {
   }
   const named = String(user?.username ?? user?.nickName ?? "").trim()
   if (named) return named
-  for (const key of ["DUIYOU_UID", "userId", "uid", "SESSION", "JSESSIONID", "token"]) {
-    const match = cookie.match(new RegExp(`(?:^|;\\s*)${key}=([^;]+)`))
-    if (match) return `${key}:${match[1].slice(0, 40)}`
-  }
-  return ""
+  if (!cookie) return ""
+  return `cookie:${createHash("sha256").update(String(cookie)).digest("hex").slice(0, 16)}`
 }

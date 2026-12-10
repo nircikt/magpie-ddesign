@@ -107,6 +107,7 @@ export async function browserLogin({
     }
   }
   const profile = mkdtempSync(join(tmpdir(), PROFILE_PREFIX))
+  let closed = false
   const child = spawn(executable, [
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
@@ -123,6 +124,12 @@ export async function browserLogin({
     url,
   ], { stdio: "ignore", windowsHide: false })
 
+  // 必须挂 error 监听：所有插件跑在同一个宿主进程里，spawn 失败（EACCES/被安全软件拦）
+  // 会变成未捕获的 'error' 事件，把整个 magpie 拖崩。
+  let spawnError = null
+  child.on("error", (error) => { spawnError = error })
+  child.on("exit", () => { closed = true })
+
   const close = async () => {
     if (platformName === "win32" && child.pid) {
       try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }) } catch {}
@@ -132,7 +139,6 @@ export async function browserLogin({
     try { rmSync(profile, { recursive: true, force: true }) } catch {}
   }
 
-  let closed = false
   const onAbort = () => { if (!closed) { closed = true; close() } }
   signal?.addEventListener("abort", onAbort, { once: true })
 
@@ -142,6 +148,8 @@ export async function browserLogin({
     let port = 0
     while (Date.now() < deadline) {
       if (signal?.aborted) return { type: "failed", error: "登录已取消" }
+      if (spawnError) return { type: "failed", error: `浏览器启动失败：${spawnError.message}` }
+      if (child.exitCode !== null) return { type: "failed", error: "浏览器窗口被关掉了，重新点一次登录。" }
       if (existsSync(portFile)) {
         const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
         if (Number.isFinite(value) && value > 0) { port = value; break }
@@ -155,6 +163,7 @@ export async function browserLogin({
     let lastError = ""
     while (Date.now() < loginDeadline) {
       if (signal?.aborted) return { type: "failed", error: "登录已取消" }
+      if (child.exitCode !== null) return { type: "failed", error: lastError || "浏览器窗口被关掉了，重新点一次登录。" }
       try {
         const cookies = await readCookies(port)
         if (cookies) {

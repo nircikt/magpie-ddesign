@@ -1,5 +1,27 @@
 # 更新记录
 
+## 1.0.3 — 2026-12-10
+
+3 份独立审计 + 运行时探针复现后的一轮 bug 修复。全部先复现、再修、再回归。
+
+- **修 P0：同 apiId 的 I2V 变体被当成 V2V**。`specOf` 原来按展示名精确匹配，但宿主传的是展示 **id**（`HappyWan (I2V)`），而免费模型的 `name` 带「· 免费2次」后缀，于是 7 条免费 I2V 全部落到 V2V 规格（实测错配 7 / 41）。改为 id 优先 → 名字 → 前缀 → apiId 兜底，错配降为 0 / 41。
+- **修 P0：上游 5xx 被吞成 200 空回复**。loader 原来不看 `response.ok`，也不检查 200 信封里的业务错误，上游 500 / 403 / 200+`success:false` 全部变成宿主眼里的「成功但没内容」。现在 `!response.ok` 原样上抛（5xx→5xx、403→403+`x-magpie-sign-in: kept`、401→`sign_in_required`、429→429+`Retry-After: 60`），200 信封有错误码时按错误处理，非流式聚合出空 content 且无 `tool_calls` 时给 502 `empty_content`；流式先看首块，是错误帧就改成错误响应。
+- **修 P0：活动页按钮点了报错**。`action({id:"activity"})` 里写的是小驼峰 `activityUrl`，import 的却是 `ACTIVITY_URL`，一点就 `ReferenceError`。改为返回 `{ message, url }`。
+- **修 P0：视频首帧取到空数组**。`body.image ?? ...` 遇上解析器留下的 `[]`（truthy）不会短路，会把空数组当首帧传给 `bytesOf` 抛 `EMPTY_MEDIA`。新增 `firstMedia()` 按「真有内容」取值，同时支持 `image: ["u1","u2"]` 取第一张当首帧、其余当参考图。
+- **修 P0：任务 id 缺失时静默轮询到超时**。图片/视频下单没拿到 `publicId` 就直接 502 `NO_PUBLIC_ID`（原来会 `?publicId=null` 空转到 600 / 900 秒再报一句笼统的失败）；轮询完成但没有产物给 502 `TASK_EMPTY`。
+- **修 P0：额度用完不成 429**。站点常把「余额不足」放在 HTTP 200 的信封里，原来只按上游状态码分层，网关会当普通故障按 failRate 指数重试。现在按 code / 文案识别额度类失败并统一映射 429 + `Retry-After`，`retryable` 置 false。
+- **I2V 模型没首帧直接 400**（`MISSING_FIRST_FRAME`）：原来会发一张必失败的单、白扣额度。同时校验尾帧必须配首帧、模型不支持首/尾帧时提前拒绝、参考图张数超上限提前拒绝。
+- **SSE 过滤改成黑名单**：原来只放行 `event: message`，`event: error` 整条被丢掉，流式请求的错误变成「空回复」。现在只跳过 `meta` / `ping` / `heartbeat` / `keep-alive`，其余原样交给宿主。
+- **聚合补 `tool_calls`**：非流式聚合会丢掉分片下发的工具调用，等于把声明过的 `toolcall` 能力作废。
+- **签到不再吞登录失效**：`claimAll` 里裸 `catch {}` 会把 401 吞成「今天已经签到」，现在只吞「这个任务不可领」，登录失效 / 取消 / 网络一律上抛。
+- **账号 id 不再外泄凭据**：兜底 id 从「Cookie 片段」改成 sha256 指纹；`XSRF-TOKEN` 的 `decodeURIComponent` 加保护（坏转义会让整个用量/签到崩掉）。
+- **任务状态判定放宽**：`done` / `failed` 从「只认 FINISHED+SUCCEED」改为大小写无关的状态白名单（SUCCESS / SUCCEEDED / COMPLETED / ERROR / CANCEL / REJECT / STOP / KILLED…），避免任务已完成却永远轮询到超时。
+- **浏览器登录不再可能拖崩宿主**：`spawn` 补 `error` / `exit` 监听，浏览器被关掉或启动失败立刻给出可读提示（原来未捕获的 `error` 事件会带走整个 magpie 进程）。
+- **素材上传**：裸 base64 增加完整性校验（`Buffer.from` 会静默忽略非法字符，解出半张图只会得到莫名其妙的失败）；OSS 直传支持取消；建单/确认不再重试（POST 重发会重复建单）。
+- **HTTP 层**：只有幂等的 GET / HEAD 才重试，预取消的 signal 立即短路。
+- **自检加强**：`scripts/check.mjs` 从 67 条加到 70 条，新增第 9 组「行为层」——真的跑一遍 `tests/`，形状对了但行为坏了也算发版失败。测试从 60 个加到 73 个，其中 12 个打桩 `fetch` 跑真实 loader（上游 500 / 403 / 401 / 200+业务错误 / 空正文 / 空内容 / 裸 JSON / SSE 过滤 / 错误帧 / 未知模型 / tool_calls 聚合）。
+- 文档改正：`/videos/generations` 不存在（404），端点应为 `/videos`；并如实写上「当前宿主 `/v1/videos` 只认内置视频供应商，插件注册的视频模型暂时发不出去」。
+
 ## 1.0.2 — 2026-12-10
 
 按 magpie 0.1.5560 契约与站点实测做全面自检后的修复与补全。
