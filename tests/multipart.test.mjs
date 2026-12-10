@@ -41,6 +41,17 @@ test("没有文件名的 multipart 文件按 MIME 补扩展名", async () => {
   assert.match(sources[0].name, /\.jpg$/)
 })
 
+test("multipart 里 image / images 是字符串时也要保留为参考图", async () => {
+  const { bytes, contentType } = await multipartOf((form) => {
+    form.set("prompt", "猫")
+    form.append("image", "https://cdn.example/cat.png")
+    form.append("images", "data:image/png;base64,AAA")
+  })
+  const parsed = await parseMediaRequest({ body: bytes, headers: { "content-type": contentType } })
+  assert.deepEqual(parsed.body.image, ["https://cdn.example/cat.png", "data:image/png;base64,AAA"])
+  assert.equal(parsed.files.length, 0)
+})
+
 test("JSON 体仍然走 JSON 解析", async () => {
   const parsed = await parseMediaRequest({
     body: JSON.stringify({ prompt: "猫", model: "ddesign/标准图片模型 (I2I)", image: "data:image/png;base64,AAA" }),

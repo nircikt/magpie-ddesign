@@ -88,7 +88,8 @@ export function readChatPayload(text) {
   if (!trimmed) return []
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     const parsed = safeJson(trimmed)
-    return parsed ? [parsed] : []
+    if (!parsed) return []
+    return Array.isArray(parsed) ? parsed : [parsed]
   }
   return parseSse(trimmed)
 }

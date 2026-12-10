@@ -854,11 +854,16 @@ export const TEXT_BY_API_ID = new Map(TEXT_MODELS.map((model) => [model.apiId, m
 
 /** 把模型展示名、分组名、apiId 都还原成站内 apiId；找不到就原样返回（站点自己的 id 直接可用）。 */
 export function apiIdOf(modelId) {
-  const raw = String(modelId ?? "")
+  const raw = String(modelId ?? "").split("::")[0]
+  const bare = raw.replace(/^[^/]*\//, "")
   if (MEDIA_BY_ID.has(raw)) return MEDIA_BY_ID.get(raw).apiId
+  if (MEDIA_BY_ID.has(bare)) return MEDIA_BY_ID.get(bare).apiId
   if (TEXT_BY_API_ID.has(raw)) return raw
+  if (TEXT_BY_API_ID.has(bare)) return bare
   if (MEDIA_BY_API_ID.has(raw)) return raw
-  return raw.includes("::") ? raw.split("::")[0] : raw
+  if (MEDIA_BY_API_ID.has(bare)) return bare
+  if (/^[0-9a-f]{32}$/i.test(bare)) return bare
+  return raw
 }
 
 /** 文本模型的展示名（同名就用官方 label）。 */

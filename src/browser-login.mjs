@@ -130,16 +130,23 @@ export async function browserLogin({
   child.on("error", (error) => { spawnError = error })
   child.on("exit", () => { closed = true })
 
-  const close = async () => {
-    if (platformName === "win32" && child.pid) {
-      try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }) } catch {}
-    }
-    try { child.kill() } catch {}
-    await sleep(300)
-    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+  let closing = null
+  const close = () => {
+    if (closing) return closing
+    closing = (async () => {
+      if (platformName === "win32" && child.pid && child.exitCode === null) {
+        try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }) } catch {}
+      }
+      if (child.exitCode === null) {
+        try { child.kill() } catch {}
+      }
+      await sleep(300)
+      try { rmSync(profile, { recursive: true, force: true }) } catch {}
+    })()
+    return closing
   }
 
-  const onAbort = () => { if (!closed) { closed = true; close() } }
+  const onAbort = () => { if (!closed) { closed = true; void close() } }
   signal?.addEventListener("abort", onAbort, { once: true })
 
   try {
@@ -161,6 +168,7 @@ export async function browserLogin({
     onProgress("浏览器已打开：在窗口里用手机号 / 扫码登录堆友，登录成功后会自动关闭。")
     const loginDeadline = Date.now() + timeoutMs
     let lastError = ""
+    let waitMs = 1000
     while (Date.now() < loginDeadline) {
       if (signal?.aborted) return { type: "failed", error: "登录已取消" }
       if (child.exitCode !== null) return { type: "failed", error: lastError || "浏览器窗口被关掉了，重新点一次登录。" }
@@ -176,11 +184,14 @@ export async function browserLogin({
       } catch (error) {
         lastError = String(error?.message ?? error)
       }
-      await sleep(1000)
+      // 匿名访问也会下发 Cookie；每秒 verify 一次会在 5 分钟里打上百次站点请求。
+      await sleep(waitMs)
+      waitMs = Math.min(5000, waitMs * 2)
     }
     return { type: "failed", error: lastError || "等待登录超时。可以再试一次，或用「粘贴 Cookie」登录。" }
   } finally {
     signal?.removeEventListener("abort", onAbort)
-    if (!closed) { closed = true; await close() }
+    closed = true
+    await close()
   }
 }

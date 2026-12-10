@@ -60,7 +60,7 @@ export async function claimDaily(credential, { signal } = {}) {
   // 这次已经试过了：无论站点有没有发豆，都把快照里这条标成已处理。
   // 否则 checkinHook 接着跑 claimAll 会再 POST 一次同一个任务。
   if (task) task.finished = true
-  return { state: claimed.granted ? "claimed" : "not_granted", task, tasks, credit: claimed.pointCount }
+  return { state: claimed.granted ? "claimed" : "not_granted", task, tasks, credit: claimed.granted ? claimed.pointCount : 0 }
 }
 
 /** 这些错误不该被「单个任务失败不打断」吞掉。 */

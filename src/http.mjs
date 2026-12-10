@@ -127,10 +127,31 @@ export async function request(credential, path, { method, body, signal, timeoutM
 //   - 请求级（参数不对、素材类型不支持）：400，agent 能自己改参数重试
 //   - 其它：上游故障，502/503
 const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_FOUND", "NO_PERMISSION", "MODEL_OFFLINE"])
-const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST"])
+const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST", "PROMPT_TOO_LONG", "MISSING_REFERENCE"])
 const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
 const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
 const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
+
+/**
+ * 把站点的字符串业务码或数字状态码翻成 HTTP 语义。
+ * chat 的 200 信封与媒体/堆豆的 DesignError 共用这一张表，避免同一个 CE-011
+ * 在一条路径报 404、另一条路径报 502。
+ */
+export function statusOfCode(value) {
+  const code = String(value ?? "").trim()
+  if (!code) return 0
+  if (MODEL_CODES.has(code)) return 404
+  if (QUOTA_CODES.has(code)) return 429
+  if (REQUEST_CODES.has(code) || RETRYABLE_ACTIONS.has(code)) return 400
+  if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE" || code === "401") return 401
+  if (code === "ABORTED") return 499
+  if (code === "TIMEOUT" || code === "NETWORK") return 503
+  if (/^\d{3}$/.test(code)) {
+    const numeric = Number(code)
+    if (numeric >= 400 && numeric < 600) return numeric
+  }
+  return 0
+}
 
 /** HTTP 200 信封里的额度类失败，也要当成 429 处理。 */
 function creditExhausted(payload, status) {
@@ -173,10 +194,25 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (MODEL_CODES.has(code)) {
     status = 404
     type = "model_not_found"
+  } else {
+    // 字符串码 "400"/"403"/"429" 与数字码走同一张表；否则同一错误在不同路径语义不一致。
+    const byCode = statusOfCode(code)
+    if (byCode === 429) {
+      status = 429
+      type = "rate_limit_error"
+    } else if (byCode === 403) {
+      status = 403
+      type = "permission_error"
+    } else if (byCode >= 400 && byCode < 500) {
+      status = byCode
+      type = "invalid_request_error"
+    }
   }
-  // 额度类错误必须同时命中 creditWords + brokeWords，网关才不会按 failRate 指数重试
+  // 只有真的额度耗尽才改写文案并打 credit 标记；普通限流保留站点原文案。
+  if (status === 429 && type === "upstream_error") type = "rate_limit_error"
+  const quota = status === 429 && (QUOTA_CODES.has(code) || CREDIT_WORDS.test(message) || creditExhausted(design?.payload, 0))
   const body = { error: { type, code, message } }
-  if (status === 429) {
+  if (quota) {
     body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`
     body.error.credit = "exhausted"
   }

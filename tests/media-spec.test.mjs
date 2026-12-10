@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { createImage, createVideo, estimateSize, specOf } from "../src/media.mjs"
+import { createImage, createVideo, checkVideoInput, estimateSize, specOf } from "../src/media.mjs"
 import { MEDIA_MODELS } from "../src/models.mjs"
 
 const CREDENTIAL = { cookie: "test=1", csrf: "csrf" }
@@ -125,7 +125,7 @@ test("createVideo 时长超出模型上限时夹紧", async () => {
 })
 
 test("I2V 模型没给首帧时直接报 MISSING_FIRST_FRAME，不发坏单", async () => {
-  const target = MEDIA_MODELS.find((item) => item.group === "I2V")
+  const target = MEDIA_MODELS.find((item) => item.group === "I2V" && item.firstFrame === true)
   const stub = stubFetch([
     ["listIntegrateModel", () => json({ success: true, data: { I2I: [], V2V: [], I2V: [] } })],
   ])
@@ -137,6 +137,18 @@ test("I2V 模型没给首帧时直接报 MISSING_FIRST_FRAME，不发坏单", as
     assert.equal(stub.calls.some((call) => call.target.includes("integrateGenerateVideo")), false)
   } finally {
     stub.restore()
+  }
+})
+
+test("目录标了 firstFrame:false 的 I2V 变体不能同时被两条规则锁死", () => {
+  const targets = MEDIA_MODELS.filter((item) => item.group === "I2V" && item.firstFrame === false)
+  assert.ok(targets.length >= 2)
+  for (const target of targets) {
+    assert.doesNotThrow(() => checkVideoInput({ apiId: target.apiId, model: target.id, prompt: "猫", hasFirstFrame: false }))
+    assert.throws(
+      () => checkVideoInput({ apiId: target.apiId, model: target.id, prompt: "猫", hasFirstFrame: true }),
+      (error) => error.code === "UNSUPPORTED_FIRST_FRAME",
+    )
   }
 })
 

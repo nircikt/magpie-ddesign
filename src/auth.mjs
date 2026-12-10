@@ -6,12 +6,12 @@
 
 import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, readCredential } from "./credential.mjs"
-import { errorResponse, isSignInError } from "./http.mjs"
+import { errorResponse, isSignInError, statusOfCode } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
-import { createImage, createVideo, waitForTask } from "./media.mjs"
+import { createImage, createVideo, checkImageInput, checkVideoInput, waitForTask } from "./media.mjs"
 import { uploadAssets } from "./asset.mjs"
 
 async function verifyCookie(cookies, { signal } = {}) {
@@ -100,11 +100,20 @@ const USAGE_OK_TTL_MS = 60_000
 const USAGE_FAIL_TTL_MS = 5_000
 const usageCache = new Map()
 
+function usageCacheKey(credential) {
+  return String(credential?.cookie ?? "").slice(-32)
+}
+
+function invalidateUsage(credential) {
+  const key = usageCacheKey(credential)
+  if (key) usageCache.delete(key)
+}
+
 export function usageHook() {
   return async (getAuth) => {
     const credential = readCredential(await getAuth())
     if (!credential.cookie) return { error: "未登录堆友" }
-    const cacheKey = credential.cookie.slice(-32)
+    const cacheKey = usageCacheKey(credential)
     const hit = usageCache.get(cacheKey)
     if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_FAIL_TTL_MS)) return hit.value
     try {
@@ -240,7 +249,7 @@ export async function parseMediaRequest(init) {
         ratio: strOf("ratio"),
         clarity: strOf("clarity"),
         duration: strOf("duration"),
-        image: pickStrings("image_url", "image_urls"),
+        image: pickStrings("image_url", "image_urls", "image", "images"),
         reference_images: pickStrings("reference_images"),
       },
       files,
@@ -275,6 +284,8 @@ async function handleImage(credential, init) {
   const apiId = apiIdOf(body.model ?? "")
   const { images } = refSourcesOf(body)
   const sources = [...images, ...(await filesToSources(files))]
+  // 先把纯参数校验跑完再上传：prompt 超长/参考图超限的请求不该先把素材传到站点。
+  checkImageInput({ apiId, model: body.model, prompt: body.prompt, refCount: sources.length })
   const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal }) : []
   const task = await createImage(credential, {
     apiId,
@@ -305,6 +316,16 @@ async function handleVideo(credential, init) {
   const lastSource = firstMedia(body.last_frame_image, body.last_frame_url)
   const imageRest = images.filter((item) => item !== firstSource)
   const fileRest = fileSources.slice(firstFromFiles ? 1 : 0)
+  // 上传前先校验首/尾帧、参考数量与 prompt，避免必失败的请求把素材传到站点。
+  checkVideoInput({
+    apiId,
+    model: body.model,
+    prompt: body.prompt,
+    imageCount: imageRest.length + fileRest.length,
+    videoCount: videos.length,
+    hasFirstFrame: Boolean(firstSource),
+    hasLastFrame: Boolean(lastSource),
+  })
   const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal }) : []
   const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal }) : []
   const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal }) : []
@@ -352,7 +373,7 @@ export function firstMedia(...candidates) {
 }
 
 /** 上游的真实失败要给宿主真实状态码，否则插件测试假 ✓、agent 拿到空回复还当成功。 */
-function chatErrorResponse(status, message) {
+function chatErrorResponse(status, message, { quota = false } = {}) {
   const code = status === 401 ? "sign_in_required"
     : status === 403 ? "model_forbidden"
       : status === 404 ? "model_not_found"
@@ -363,9 +384,8 @@ function chatErrorResponse(status, message) {
       : status === 404 ? "model_not_found"
         : status === 429 ? "rate_limit_error"
           : "upstream_error"
-  const text = status === 429 && !/余额|欠费|充值|credit|balance/i.test(message)
-    ? `${message}（余额不足，请充值或明天再试）`
-    : message
+  const quotaHit = status === 429 && (quota || /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i.test(message))
+  const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
   const headers = { "content-type": "application/json" }
   // 403 是「这个模型不让你用」，不是登录失效：标 kept 免得宿主把账号摘掉。
   if (status === 403) headers["x-magpie-sign-in"] = "kept"
@@ -387,12 +407,14 @@ export function upstreamErrorFromText(text) {
     try { json = JSON.parse(raw) } catch { continue }
     if (!json || typeof json !== "object") continue
     if (Array.isArray(json.choices) && json.choices.length) return null
-    const code = Number(json.code ?? json.status ?? 0)
+    const rawCode = json.code ?? json.status ?? 0
+    const byCode = statusOfCode(rawCode)
+    const numeric = Number(rawCode)
     const message = json.message ?? json.msg ?? json.error?.message ?? json.error
-    const bad = Boolean(json.error) || json.success === false || (code >= 400 && code < 600)
+    const bad = Boolean(json.error) || json.success === false || byCode >= 400 || (numeric >= 400 && numeric < 600)
     if (!bad) continue
-    const status = code >= 400 && code < 600 ? code : 502
-    return chatErrorResponse(status, String(message ?? "堆友返回了错误"))
+    const status = byCode >= 400 ? byCode : numeric >= 400 && numeric < 600 ? numeric : 502
+    return chatErrorResponse(status, String(message ?? "堆友返回了错误"), { quota: byCode === 429 })
   }
   return null
 }
@@ -446,13 +468,19 @@ function jsonFromPayload(chunks, model) {
 function sseFromPayload(chunks, model) {
   const payload = aggregateChat(chunks, { model })
   const message = payload.choices[0]?.message ?? {}
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : []
   const chunk = {
     ...payload,
     object: "chat.completion.chunk",
     choices: [{
       index: 0,
-      delta: { role: "assistant", content: message.content ?? "", ...(message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}) },
-      finish_reason: payload.choices[0]?.finish_reason ?? "stop",
+      delta: {
+        role: "assistant",
+        content: message.content ?? "",
+        ...(message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}),
+        ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+      },
+      finish_reason: payload.choices[0]?.finish_reason ?? (toolCalls.length ? "tool_calls" : "stop"),
     }],
   }
   const body = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
@@ -532,6 +560,9 @@ export function loaderHook() {
             if (broken) return broken
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
+            if (isEmptyReply(payload)) {
+              return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+            }
             return sseFromPayload(payload, requestedModel || parsedBody?.model)
           }
           // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
@@ -565,6 +596,7 @@ export function actionHook() {
     if (!credential.cookie) return { message: "未登录堆友，请先登录" }
     if (id === "activity") return { message: "活动页已打开", url: ACTIVITY_URL }
     if (id === "checkin") {
+      invalidateUsage(credential)
       try {
         const daily = await claimDaily(credential, { signal })
         if (daily.state === "claimed") return { message: `签到成功 +${daily.credit} 堆豆` }
@@ -576,6 +608,7 @@ export function actionHook() {
       }
     }
     if (id === "refresh" || id === "quota") {
+      invalidateUsage(credential)
       try {
         const [balance, expiring] = await Promise.all([readBalance(credential, { signal }), readExpiring(credential, { signal }).catch(() => null)])
         const due = expiring?.pointCount ? `，${expiring.pointCount} 个今天到期` : ""
@@ -585,6 +618,7 @@ export function actionHook() {
       }
     }
     if (id === "claim-all") {
+      invalidateUsage(credential)
       try {
         const daily = await claimDaily(credential, { signal })
         const rest = await claimAll(credential, { signal, tasks: daily.tasks })
@@ -627,6 +661,8 @@ export function checkinHook() {
     } catch (error) {
       if (isSignInError(error)) return { outcome: "failed", message: "堆友登录已失效，请重新登录" }
       return { outcome: "failed", message: String(error?.message ?? error) }
+    } finally {
+      invalidateUsage(credential)
     }
   }
 }

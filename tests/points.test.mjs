@@ -71,6 +71,18 @@ test("claimDaily 未签到时领一次，记 80 堆豆", async () => {
   } finally { mock.restore() }
 })
 
+test("claimDaily 站点给 givePoint:false 时不把 pointCount 记成到账", async () => {
+  const mock = mockFetch((call) => {
+    if (call.url.endsWith("/finishTask")) return { body: { success: true, data: { givePoint: false, pointCount: 80 } } }
+    return { body: tasksPayload([{ code: "EVERYDAY_LOGIN", name: "每日登录", taskType: "EVERYDAY", rewardCount: 80, state: "UNFINISHED" }]) }
+  })
+  try {
+    const daily = await claimDaily(credential)
+    assert.equal(daily.state, "not_granted")
+    assert.equal(daily.credit, 0)
+  } finally { mock.restore() }
+})
+
 test("claimAll 跳过每日任务与已完成任务，只领可领的", async () => {
   const mock = mockFetch((call) => {
     if (call.url.endsWith("/finishTask")) {

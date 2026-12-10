@@ -59,3 +59,11 @@ test("媒体模型同名不同分组仍然是不同的 id", () => {
   assert.ok(v2v && i2v)
   assert.equal(apiIdOf(v2v.id), apiIdOf(i2v.id))
 })
+
+test("apiIdOf 去掉宿主加的 ddesign/ 前缀，但保留 apiId 自带的斜杠", () => {
+  assert.equal(apiIdOf("ddesign/qwen3.8-flash"), "qwen3.8-flash")
+  assert.equal(apiIdOf("ddesign/moonshot/kimi-k2.7-code"), "moonshot/kimi-k2.7-code")
+  const media = MEDIA_MODELS[0]
+  assert.equal(apiIdOf(`ddesign/${media.id}`), media.apiId)
+  assert.equal(apiIdOf("ddesign/03871877c5d311f08f2e00163e00a885"), "03871877c5d311f08f2e00163e00a885")
+})

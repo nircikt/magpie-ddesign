@@ -35,6 +35,14 @@ async function ask(hook, { model = "ddesign/qwen3.8-flash", stream = false } = {
   })
 }
 
+async function askMedia(hook, path, body) {
+  return hook.fetch(`https://d.design/api/v1${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  })
+}
+
 const CHAT_OK = { id: "c1", choices: [{ index: 0, message: { role: "assistant", content: "你好" }, finish_reason: "stop" }] }
 
 test("上游 5xx 必须原样报错，不能被吞成 200 空回复", async () => {
@@ -244,4 +252,107 @@ test("aggregateChat 把分片的 tool_calls 拼起来", () => {
   assert.equal(call.id, "call_1")
   assert.equal(call.function.name, "do_it")
   assert.equal(call.function.arguments, '{"a":1}')
+})
+
+test("HTTP 200 信封里的字符串模型码要报 404，不能降级成 502", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { success: false, code: "CE-011", message: "模型无权限" }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth))
+    assert.equal(response.status, 404)
+    const body = await response.json()
+    assert.equal(body.error.type, "model_not_found")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("stream:true 但上游回 JSON 时，空回复也要报 502", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { id: "c1", choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: "stop" }] }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+    assert.equal(response.status, 502)
+    assert.match((await response.json()).error.message, /空回复/)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("stream:true 但上游回 JSON 时，tool_calls 不能丢", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, {
+    id: "c1",
+    choices: [{
+      index: 0,
+      message: { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "do_it", arguments: "{\"a\":1}" } }] },
+      finish_reason: "tool_calls",
+    }],
+  }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+    const text = await response.text()
+    const data = text.split(/\r?\n/).find((line) => line.startsWith("data: {"))
+    const chunk = JSON.parse(data.slice(5).trim())
+    assert.equal(chunk.choices[0].delta.tool_calls[0].function.name, "do_it")
+    assert.equal(chunk.choices[0].finish_reason, "tool_calls")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("图片 prompt 超长时先校验，不把参考图传到站点", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { success: true, data: {} }))
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/images/generations", {
+      model: "ddesign/标准图片模型 (I2I)",
+      prompt: "长".repeat(2001),
+      image: ["https://cdn.example/cat.png"],
+    })
+    assert.equal(response.status, 400)
+    assert.equal(stub.calls.length, 0)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("视频参考超限时先校验，不把素材传到站点", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { success: true, data: {} }))
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/可灵3.0 Omni (V2V)",
+      prompt: "猫",
+      video: ["https://cdn.example/a.mp4", "https://cdn.example/b.mp4"],
+    })
+    assert.equal(response.status, 400)
+    assert.equal(stub.calls.length, 0)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("刷新/签到动作成功后要让用量缓存失效，卡片不再显示旧余额", async () => {
+  const plugin = await DDesignPlugin()
+  const auth = async () => ({ metadata: { cookie: "sid=cache-test", csrf: "csrf" } })
+  let balance = 100
+  const stub = stubUpstream((url) => {
+    if (url.includes("/api/point/getPoint")) {
+      return jsonResponse(200, { success: true, data: { amount: balance, userId: "u", teamId: "DUIYOU" } })
+    }
+    return jsonResponse(200, { success: true, data: {} })
+  })
+  try {
+    const first = await plugin.auth.usage(auth)
+    assert.equal(first.windows[0].balance, 100)
+    balance = 200
+    const cached = await plugin.auth.usage(auth)
+    assert.equal(cached.windows[0].balance, 100)
+    await plugin.auth.action(auth, "ddesign", { id: "refresh" })
+    const fresh = await plugin.auth.usage(auth)
+    assert.equal(fresh.windows[0].balance, 200)
+  } finally {
+    stub.restore()
+  }
 })

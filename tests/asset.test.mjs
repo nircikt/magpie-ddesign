@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { assertMediaName, extOf, mimeOf, ossAuthorization, ossUrl, bytesOf } from "../src/asset.mjs"
+import { assertMediaName, extOf, mimeOf, ossAuthorization, ossUrl, bytesOf, sniffExt, uploadAsset } from "../src/asset.mjs"
 import { pickClarity, pickCount, pickDuration, pickRatio } from "../src/media.mjs"
 
 const BUCKET = "demo-bucket"
@@ -61,6 +61,32 @@ test("bytesOf 支持 data URL 与裸 base64", async () => {
   const raw = await bytesOf(png)
   assert.equal(raw.bytes.length, fromData.bytes.length)
   await assert.rejects(() => bytesOf("not-a-media"), /只支持 http/)
+})
+
+test("裸 base64 参考图按 magic bytes 补扩展名，不再被当成 .bin 拒掉", async () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  assert.equal(sniffExt(Buffer.from(png, "base64")), "png")
+  const original = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    if (target.includes("assetCreate")) {
+      return new Response(JSON.stringify({ success: true, data: { fileId: "file-1", accessKeyId: "ak", accessKeySecret: "sk", bucket: "bucket", region: "oss-cn-beijing", key: "key.png", stsToken: "sts" } }), { status: 200 })
+    }
+    if (target.includes("assetConfirm")) {
+      return new Response(JSON.stringify({ success: true, data: { fileId: "production/user/ref.png", url: "https://cdn.example/ref.png" } }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch ${target}`)
+  }
+  try {
+    const result = await uploadAsset({ cookie: "sid=test", csrf: "csrf" }, png, {
+      fileName: "reference-1",
+      fetcher: async () => ({ status: 200, ok: true }),
+    })
+    assert.match(result.name, /\.png$/)
+    assert.equal(result.fileId, "production/user/ref.png")
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("pickRatio 在允许值里选最接近的比例", () => {

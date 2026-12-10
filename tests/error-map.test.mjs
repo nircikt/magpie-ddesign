@@ -40,8 +40,29 @@ test("429 的文案同时含额度与充值词，避免网关指数重试", asyn
   const response = errorResponse(new DesignError("请求过于频繁", { status: 429, retryable: true }))
   assert.equal(response.status, 429)
   const body = await bodyOf(response)
+  assert.doesNotMatch(body.error.message, /余额不足/)
+  assert.equal(body.error.credit, undefined)
+})
+
+test("额度类 429 才改写文案并打 credit 标记", async () => {
+  const response = errorResponse(new DesignError("堆豆不足", { code: "QUOTA_LIMIT", status: 429, retryable: false }))
+  assert.equal(response.status, 429)
+  const body = await bodyOf(response)
   assert.match(body.error.message, /余额不足/)
   assert.match(body.error.message, /充值/)
+  assert.equal(body.error.credit, "exhausted")
+})
+
+test("字符串业务码与数字状态码都按同一张表映射", async () => {
+  const model = errorResponse(new DesignError("模型不可用", { code: "CE-011", status: 200 }))
+  assert.equal(model.status, 404)
+  assert.equal((await bodyOf(model)).error.type, "model_not_found")
+  const badRequest = errorResponse(new DesignError("参数不对", { code: "PROMPT_TOO_LONG", status: 200 }))
+  assert.equal(badRequest.status, 400)
+  assert.equal((await bodyOf(badRequest)).error.type, "invalid_request_error")
+  const forbidden = errorResponse(new DesignError("没权限", { code: "403", status: 200 }))
+  assert.equal(forbidden.status, 403)
+  assert.equal((await bodyOf(forbidden)).error.type, "permission_error")
 })
 
 test("其余上游故障 → 502", async () => {

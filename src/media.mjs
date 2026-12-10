@@ -249,26 +249,65 @@ function checkedPrompt(spec, prompt) {
 }
 
 /**
+ * 出图前的纯校验：提示词、必填参考图、参考图上限。
+ * 上传素材之前先跑一遍，避免「必失败的单」先把 N 张图传到站点再 400。
+ */
+export function checkImageInput({ apiId, model, prompt, refCount = 0 } = {}) {
+  const spec = specOf(apiId, model)
+  const text = checkedPrompt(spec, prompt)
+  const count = Math.max(0, Number(refCount) || 0)
+  if (spec?.uploadRequired && count === 0) {
+    throw new DesignError("这个图片模型必须传参考图（image / images）", { code: "MISSING_REFERENCE", status: 400 })
+  }
+  const imageCap = Number(spec?.uploadMax)
+  if (Number.isFinite(imageCap) && imageCap >= 0 && count > imageCap) {
+    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${count} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  return { spec, text }
+}
+
+/**
+ * 出视频前的纯校验：提示词、首/尾帧、参考图/视频上限。
+ * I2V 只有在目录明确要求首帧（firstFrame === true）时才强制；
+ * 目录标了 firstFrame:false 的 I2V 变体（Seedance 2.5 / 海螺2.3）按纯提示词生成，
+ * 否则它们会同时命中「缺首帧」和「不支持首帧」，永远发不出去。
+ */
+export function checkVideoInput({ apiId, model, prompt, imageCount = 0, videoCount = 0, hasFirstFrame = false, hasLastFrame = false } = {}) {
+  const spec = specOf(apiId, model)
+  const text = checkedPrompt(spec, prompt)
+  const images = Math.max(0, Number(imageCount) || 0)
+  const videos = Math.max(0, Number(videoCount) || 0)
+  if (spec?.group === "I2V" && spec.firstFrame === true && !hasFirstFrame) {
+    throw new DesignError("这个模型要先传首帧图（image / first_frame_image）", { code: "MISSING_FIRST_FRAME", status: 400 })
+  }
+  if (hasLastFrame && !hasFirstFrame) throw new DesignError("尾帧必须和首帧一起传", { code: "MISSING_FIRST_FRAME", status: 400 })
+  if (hasFirstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
+  if (hasLastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
+  const imageCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
+  const videoCap = Number.isFinite(spec?.refVideoMax) ? spec.refVideoMax : 4
+  if (images > imageCap) {
+    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${images} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  if (videos > videoCap) {
+    throw new DesignError(`这个模型最多带 ${videoCap} 个参考视频，收到 ${videos} 个`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  return { spec, text }
+}
+
+/**
  * 出图。refs 是已上传的站内 fileId（参考图/图生图），走 picFiles 字段。
  * 尺寸、比例、清晰度、张数都按该模型自己的 allowedValues 纠偏，避免请求非法值被上游拒。
  */
 export async function createImage(credential, { apiId, model, prompt, n = 1, size, ratio, clarity, refs = [], signal } = {}) {
-  const spec = specOf(apiId, model)
-  const text = checkedPrompt(spec, prompt)
-  if (spec?.uploadRequired && refs.length === 0) {
-    throw new DesignError("这个图片模型必须传参考图（image / images）", { code: "MISSING_REFERENCE", status: 400 })
-  }
-  const imageCap = Number(spec?.uploadMax)
-  if (Number.isFinite(imageCap) && imageCap >= 0 && refs.length > imageCap) {
-    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${refs.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
-  }
+  const refList = Array.isArray(refs) ? refs : []
+  const { spec, text } = checkImageInput({ apiId, model, prompt, refCount: refList.length })
   const groups = await mediaDirectory(credential, { signal }).catch(() => null)
   const modelMeta = groups ? findMediaModel(groups, apiId) : null
   const parsed = parseSize(size)
   const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "1_1")
   const chosenClarity = pickClarity(spec?.resolutions, clarity ?? (parsed.width ? clarityOf(parsed) : "1K"))
   const count = pickCount(spec?.genCounts, n)
-  const withRef = refs.length > 0
+  const withRef = refList.length > 0
   const resolved = modelMeta ? resolveImageSize(modelMeta, { clarity: chosenClarity, ratio: chosenRatio, hasReference: withRef }) : null
   // 模型自己报了分辨率表就以它为准（标准图片模型只有 2K，传 4096 会被拒）
   const constrained = (spec?.resolutions?.length ?? 0) > 0
@@ -289,7 +328,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
     height: dims.height,
     generateMode: "INTELLIGENT",
   }
-  if (withRef) body.picFiles = refs.map((fileId) => ({ fileId }))
+  if (withRef) body.picFiles = refList.map((fileId) => ({ fileId }))
   const data = await request(credential, API.generateImage, {
     method: "POST",
     body,
@@ -298,7 +337,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
     timeoutMs: 60_000,
   })
   if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
-  return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, count, width: dims.width, height: dims.height, refs: refs.length }, raw: data }
+  return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, count, width: dims.width, height: dims.height, refs: refList.length }, raw: data }
 }
 
 /**
@@ -306,25 +345,17 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
  * videoGenerateType 按模型分组（I2V / V2V），无素材的纯文生视频省略该字段（站点默认 T2V）。
  */
 export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], imageRefs, videoRefs, firstFrame, lastFrame, signal } = {}) {
-  const spec = specOf(apiId, model)
-  const text = checkedPrompt(spec, prompt)
-  const imageList = Array.isArray(imageRefs) ? imageRefs : refs
+  const imageList = Array.isArray(imageRefs) ? imageRefs : Array.isArray(refs) ? refs : []
   const videoList = Array.isArray(videoRefs) ? videoRefs : []
-  // I2V 模型没有首帧就是坏单：站点要么直接失败，要么白扣一次额度。
-  if (spec?.group === "I2V" && !firstFrame) {
-    throw new DesignError("这个模型要先传首帧图（image / first_frame_image）", { code: "MISSING_FIRST_FRAME", status: 400 })
-  }
-  if (lastFrame && !firstFrame) throw new DesignError("尾帧必须和首帧一起传", { code: "MISSING_FIRST_FRAME", status: 400 })
-  if (firstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
-  if (lastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
-  const imageCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
-  const videoCap = Number.isFinite(spec?.refVideoMax) ? spec.refVideoMax : 4
-  if (imageList.length > imageCap) {
-    throw new DesignError(`这个模型最多带 ${imageCap} 张参考图，收到 ${imageList.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
-  }
-  if (videoList.length > videoCap) {
-    throw new DesignError(`这个模型最多带 ${videoCap} 个参考视频，收到 ${videoList.length} 个`, { code: "TOO_MANY_REFERENCES", status: 400 })
-  }
+  const { spec, text } = checkVideoInput({
+    apiId,
+    model,
+    prompt,
+    imageCount: imageList.length,
+    videoCount: videoList.length,
+    hasFirstFrame: Boolean(firstFrame),
+    hasLastFrame: Boolean(lastFrame),
+  })
   const parsed = parseSize(size)
   const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "16_9")
   const chosenClarity = pickClarity(spec?.resolutions, clarity ?? "720P")

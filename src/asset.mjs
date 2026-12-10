@@ -40,6 +40,18 @@ export function mimeOf(ext) {
   }
 }
 
+/** 裸 base64 没有文件名/MIME，只能看 magic bytes；否则会被当成 .bin 拒掉。 */
+export function sniffExt(bytes) {
+  const data = Buffer.from(bytes ?? [])
+  if (data.length >= 8 && data[0] === 0x89 && data.toString("ascii", 1, 4) === "PNG") return "png"
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "jpg"
+  if (data.length >= 12 && data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") return "webp"
+  if (data.length >= 12 && data.toString("ascii", 4, 8) === "ftyp") {
+    return data.toString("ascii", 8, 12).startsWith("qt") ? "mov" : "mp4"
+  }
+  return "bin"
+}
+
 /** 站点只接受图片/视频素材；其他类型在 assetCreate 前就拦掉，省一次 400。 */
 export function assertMediaName(fileName) {
   const name = String(fileName ?? "")
@@ -83,6 +95,10 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
       const chunks = []
       response.on("data", (chunk) => chunks.push(chunk))
       response.on("end", () => resolve({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8").slice(0, 300) }))
+      response.on("error", (error) => {
+        reject(error instanceof DesignError ? error : new DesignError(`素材上传失败：${error.message}`, { code: "NETWORK", retryable: true }))
+      })
+      response.on("aborted", () => reject(new DesignError("素材上传被中断", { code: "NETWORK", retryable: true })))
     })
     const onAbort = () => request.destroy(new DesignError("素材上传已取消", { code: "ABORTED" }))
     signal?.addEventListener("abort", onAbort, { once: true })
@@ -130,7 +146,8 @@ function decodeBase64(text) {
 export async function uploadAsset(credential, source, { fileName, signal, fetcher } = {}) {
   const { bytes, mime } = await bytesOf(source, { signal })
   if (!bytes.length) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
-  const ext = extOf(fileName, mime)
+  const namedExt = extOf(fileName, mime)
+  const ext = namedExt === "bin" ? sniffExt(bytes) : namedExt
   const name = assertMediaName(fileName && /\.[a-z0-9]+$/i.test(fileName) ? fileName : `reference-${Date.now()}.${ext}`)
   const contentType = mime && mime !== "application/octet-stream" ? mime : mimeOf(ext)
 

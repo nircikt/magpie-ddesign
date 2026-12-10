@@ -1,5 +1,22 @@
 # 更新记录
 
+## 1.0.5 — 2026-12-10
+
+第三轮全面自检（独立代码审计 + stdin 探针复现）后的补丁。先复现、再修、再回归。
+
+- **修 P1：两个 I2V 变体被两条校验规则锁死**。站点目录里 `Seedance 2.5 (I2V)`、`海螺2.3 (I2V)` 的 `firstFrameConfig` 为 `null` / `isShow:false`，插件却把它们标成 `firstFrame:false`；旧逻辑既要求 I2V 必须有首帧，又拒绝 `firstFrame:false` 的模型收首帧，导致怎么传都 400。现在只有 `firstFrame:true` 的 I2V 才强制首帧，`firstFrame:false` 的变体可纯 prompt 出片，传首帧仍按 `UNSUPPORTED_FIRST_FRAME` 拒绝。
+- **修 P1：multipart 里的字符串 `image` / `images` 被静默丢掉**。宿主把带图请求转成 multipart 时，参考图可能是普通字符串字段而不是文件；旧解析只认 `image_url` / `image_urls`，结果带参考图的请求变成纯文生图，不报错但出图不对。现在字符串参考图也进入上传链路。
+- **修 P1：`stream:true` 但上游回 JSON 时丢 `tool_calls` / 空回复报 200**。非流式路径已有空回复检查，流式 JSON 分支漏了；`sseFromPayload` 也只拼 content/reasoning，工具调用被丢掉。现在空回复同样 502，`tool_calls` 原样进 delta，`finish_reason` 兜底为 `tool_calls`。
+- **修 P1：签到未发豆却把 `pointCount` 记成到账**。`claimDaily` 在 `givePoint:false` 时仍返回 `credit:80`，`checkin` / `claim-all` 会把没到账的堆豆算进本轮合计。现在只有 `granted:true` 才累计。
+- **修 P2：字符串业务码在 chat 路径降级成 502**。HTTP 200 信封里的 `CE-001` / `CE-011` / `PL-004` 原来 `Number()` 后变 NaN，走 502；媒体路径却按 404 处理，同一个错误两种语义。新增 `statusOfCode()` 统一映射，chat / 媒体 / 堆豆共用一张表。
+- **修 P2：裸 base64 参考图 100% 被拒**。没有文件名 / MIME 时 `extOf` 返回 `bin`，`assertMediaName` 直接 `UNSUPPORTED_MEDIA`，与文档宣称支持裸 base64 矛盾。现在按 magic bytes 识别 PNG / JPEG / WebP / MP4 / MOV 并补扩展名。
+- **修 P2：签到 / 刷新后用量卡片仍显示旧余额**。用量缓存 60 秒，但 `checkin` / `claim-all` / `refresh` 成功后没有失效缓存。现在这些动作与 `checkinHook` 都会清掉对应账号的缓存。
+- **修 P3：任何 429 都被改写成「余额不足」**。普通限流也被打上 `credit:"exhausted"`，误导宿主与用户。现在只有额度类 code / 文案 / payload 才改写并打标记，普通 429 保留站点原文案。
+- **修 P3：必失败请求先上传素材再校验**。prompt 超长、参考超限、首尾帧不合法时，旧逻辑先把图传到站点再报错，浪费请求并留下孤儿素材。现在图片 / 视频都在上传前跑同一套 `checkImageInput` / `checkVideoInput`。
+- **修 P3：浏览器登录临时目录可能泄漏、verify 每秒一次**。浏览器自己退出时 `closed=true` 会跳过 profile 清理；登录轮询固定 1 秒，5 分钟约 600 次 verify。现在 close 幂等且 finally 必清理，轮询退避到 5 秒。
+- **健壮性**：OSS PUT 响应流补 `error` / `aborted` 监听，避免 Promise 挂死；`readChatPayload` 兼容上游直接回 JSON 数组；`REQUEST_CODES` 补 `PROMPT_TOO_LONG` / `MISSING_REFERENCE`。
+- **回归**：`node --test` 从 80 个用例增至 **93 个，93 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.4 — 2026-12-10
 
 第二轮全面自检（文档审计 + 运行时审计）后的补丁。先复现、再修、再回归。
