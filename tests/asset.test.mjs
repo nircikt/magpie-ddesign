@@ -66,6 +66,9 @@ test("bytesOf 支持 data URL 与裸 base64", async () => {
 test("裸 base64 参考图按 magic bytes 补扩展名，不再被当成 .bin 拒掉", async () => {
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
   assert.equal(sniffExt(Buffer.from(png, "base64")), "png")
+  // GIF/BMP 也在站点接受范围，裸 base64 同样要认得
+  assert.equal(sniffExt(Buffer.from("GIF89a" + "\0".repeat(10))), "gif")
+  assert.equal(sniffExt(Buffer.concat([Buffer.from("BM"), Buffer.alloc(20)])), "bmp")
   const original = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     const target = String(url)

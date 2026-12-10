@@ -4,15 +4,16 @@
 // 读余额 / 读任务 / 点签到 / 领取已经达成的任务奖励。
 // 问卷、认证、体验类任务只领取站点已经判定完成的奖励，不代做内容。
 
+import { createHash } from "node:crypto"
 import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, readCredential } from "./credential.mjs"
-import { errorResponse, isSignInError, statusOfCode } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
-import { createImage, createVideo, checkImageInput, checkVideoInput, waitForTask } from "./media.mjs"
-import { uploadAssets } from "./asset.mjs"
+import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask } from "./media.mjs"
+import { sniffExt, uploadAssets } from "./asset.mjs"
 
 async function verifyCookie(cookies, { signal } = {}) {
   const credential = { cookie: cookies.cookie, csrf: cookies.csrf }
@@ -101,7 +102,9 @@ const USAGE_FAIL_TTL_MS = 5_000
 const usageCache = new Map()
 
 function usageCacheKey(credential) {
-  return String(credential?.cookie ?? "").slice(-32)
+  // 全 cookie 指纹：尾 32 字符相同的两个账号不能串余额（accountIdOf 同款做法）。
+  const cookie = String(credential?.cookie ?? "")
+  return cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
 }
 
 function invalidateUsage(credential) {
@@ -185,9 +188,12 @@ function mediaResult(works, extra = {}) {
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 
-/** 从请求体里收集参考素材：兼容 OpenAI 图片接口与本站习惯的字段名。 */
+/** 从请求体里收集参考素材：兼容 OpenAI 图片接口与本站习惯的字段名。
+ *  {url} 对象统一归一化成 URL 字符串：firstMedia 取首帧时归一化成字符串，
+ *  若参考列表里还是原始对象，filter 去重会比不相等，首帧图被重复当成额外参考。 */
 export function refSourcesOf(body) {
-  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value])
+  const normalize = (value) => (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value) && typeof value.url === "string" ? value.url : value)
+  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize)
   return {
     images: [...pick(body?.image), ...pick(body?.image_url), ...pick(body?.images), ...pick(body?.reference_images), ...pick(body?.init_image)],
     videos: [...pick(body?.reference_videos), ...pick(body?.video), ...pick(body?.ref_video)],
@@ -238,7 +244,7 @@ export async function parseMediaRequest(init) {
       const value = form.get(name)
       return typeof value === "string" && value ? value : undefined
     }
-    const files = [...form.getAll("image"), ...form.getAll("image[]"), ...form.getAll("images"), ...form.getAll("file")]
+    const files = [...form.getAll("image"), ...form.getAll("image[]"), ...form.getAll("images"), ...form.getAll("file"), ...form.getAll("video"), ...form.getAll("video[]")]
       .filter((value) => value && typeof value !== "string" && typeof value.arrayBuffer === "function")
     return {
       body: {
@@ -251,6 +257,11 @@ export async function parseMediaRequest(init) {
         duration: strOf("duration"),
         image: pickStrings("image_url", "image_urls", "image", "images"),
         reference_images: pickStrings("reference_images"),
+        // 视频接口字段：参考视频 / 显式首尾帧，字符串形态也要收（与 JSON 体同契约）
+        reference_videos: pickStrings("reference_videos", "video", "ref_video"),
+        first_frame_image: pickStrings("first_frame_image"),
+        last_frame_image: pickStrings("last_frame_image"),
+        last_frame_url: pickStrings("last_frame_url"),
       },
       files,
     }
@@ -259,7 +270,7 @@ export async function parseMediaRequest(init) {
   }
 }
 
-/** 把 multipart 里的文件转成上传层能吃的形式（字节 + 带扩展的文件名）。 */
+/** 把 multipart 里的文件转成上传层能吃的形式（字节 + 带扩展的文件名 + 图/视频类别）。 */
 export async function filesToSources(files) {
   const out = []
   for (let index = 0; index < files.length; index += 1) {
@@ -267,9 +278,13 @@ export async function filesToSources(files) {
     if (!file?.arrayBuffer) continue
     const bytes = Buffer.from(await file.arrayBuffer())
     const type = String(file.type ?? "")
-    const ext = /png/i.test(type) ? "png" : /jpe?g/i.test(type) ? "jpg" : /webp/i.test(type) ? "webp" : /mp4/i.test(type) ? "mp4" : /mov/i.test(type) ? "mov" : "png"
+    let ext = /png/i.test(type) ? "png" : /jpe?g/i.test(type) ? "jpg" : /webp/i.test(type) ? "webp" : /gif/i.test(type) ? "gif" : /mp4/i.test(type) ? "mp4" : /mov/i.test(type) ? "mov" : /webm/i.test(type) ? "webm" : ""
+    // 未知 MIME 不能瞎兜底成 png：GIF 字节标成 image/png 传上去站点照样拒。
+    if (!ext) ext = sniffExt(bytes)
+    if (ext === "bin") throw new DesignError("参考素材类型无法识别，只支持图片（png/jpg/webp/gif）或视频（mp4/mov/webm）", { code: "UNSUPPORTED_MEDIA", status: 400 })
     const name = file.name && /\.[a-z0-9]+$/i.test(file.name) ? file.name : `reference-${index + 1}.${ext}`
-    out.push({ bytes, name })
+    const kind = /^(mp4|mov|webm|m4v)$/i.test(ext) || /^video\//i.test(type) ? "video" : "image"
+    out.push({ bytes, name, kind })
   }
   return out
 }
@@ -309,27 +324,36 @@ async function handleVideo(credential, init) {
   const apiId = apiIdOf(body.model ?? "")
   const { images, videos } = refSourcesOf(body)
   const fileSources = await filesToSources(files)
-  // 宿主用 /images/edits 那种 multipart 体时，第一个文件就是首帧。
+  // multipart 里可能混着视频文件：按类别分流，视频文件进参考视频，不能当首帧/参考图。
+  const imageFiles = fileSources.filter((item) => item.kind !== "video")
+  const videoFiles = fileSources.filter((item) => item.kind === "video")
+  // 宿主用 /images/edits 那种 multipart 体时，第一个图片文件默认当首帧——但只对支持首帧的模型。
+  // V2V / firstFrame:false 的模型收的是参考图，把第一张图硬当首帧会 400 UNSUPPORTED_FIRST_FRAME。
+  // 显式 first_frame_image 永远按首帧处理：模型不支持就该报错，而不是悄悄降级成参考图。
   // 注意不能写 `body.image ?? ...`：解析器会把缺省字段留成 `[]`，空数组是 truthy，`??` 不会短路。
-  const firstFromFiles = fileSources.length ? fileSources[0] : null
-  const firstSource = firstMedia(body.first_frame_image, body.image, body.image_url, images[0], firstFromFiles)
+  const spec = specOf(apiId, body.model)
+  const firstFromFiles = imageFiles.length ? imageFiles[0] : null
+  const explicitFirst = firstMedia(body.first_frame_image)
+  const genericFirst = firstMedia(body.image, body.image_url, images[0], firstFromFiles)
+  const firstSource = explicitFirst ?? (spec?.firstFrame === false ? null : genericFirst)
   const lastSource = firstMedia(body.last_frame_image, body.last_frame_url)
   const imageRest = images.filter((item) => item !== firstSource)
-  const fileRest = fileSources.slice(firstFromFiles ? 1 : 0)
+  const fileRest = firstSource && firstSource === firstFromFiles ? imageFiles.slice(1) : imageFiles
+  const videoList = [...videos, ...videoFiles]
   // 上传前先校验首/尾帧、参考数量与 prompt，避免必失败的请求把素材传到站点。
   checkVideoInput({
     apiId,
     model: body.model,
     prompt: body.prompt,
     imageCount: imageRest.length + fileRest.length,
-    videoCount: videos.length,
+    videoCount: videoList.length,
     hasFirstFrame: Boolean(firstSource),
     hasLastFrame: Boolean(lastSource),
   })
   const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal }) : []
   const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal }) : []
   const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal }) : []
-  const videoUploads = videos.length ? await uploadAssets(credential, videos, { prefix: "ref-video", signal: init?.signal }) : []
+  const videoUploads = videoList.length ? await uploadAssets(credential, videoList, { prefix: "ref-video", signal: init?.signal }) : []
   const imageRefs = imageUploads.map((item) => item.fileId)
   const videoRefs = videoUploads.map((item) => item.fileId)
   const task = await createVideo(credential, {
@@ -391,7 +415,10 @@ function chatErrorResponse(status, message, { quota = false } = {}) {
   if (status === 403) headers["x-magpie-sign-in"] = "kept"
   if (status === 429) headers["retry-after"] = "60"
   if (status >= 500) headers["x-magpie-sign-in"] = "kept"
-  return new Response(JSON.stringify({ error: { type, code, message: text } }), { status, headers })
+  const error = { type, code, message: text }
+  // 与 errorResponse 同形状：额度耗尽打 credit 标记，宿主据此停重试。
+  if (quotaHit) error.credit = "exhausted"
+  return new Response(JSON.stringify({ error }), { status, headers })
 }
 
 /** 从上游正文/SSE 首块里认出错误信封；认不出返回 null。 */
@@ -402,24 +429,36 @@ export function upstreamErrorFromText(text) {
     .map((line) => (/^data:/i.test(line.trim()) ? line.trim().slice(5).trim() : null))
     .filter((line) => line != null && line !== "" && line !== "[DONE]")
   const candidates = dataLines.length ? dataLines : [body]
-  for (const raw of candidates) {
-    let json = null
-    try { json = JSON.parse(raw) } catch { continue }
-    if (!json || typeof json !== "object") continue
+  const envelopeError = (json) => {
+    if (!json || typeof json !== "object") return null
     if (Array.isArray(json.choices) && json.choices.length) return null
     const rawCode = json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
     const numeric = Number(rawCode)
     const message = json.message ?? json.msg ?? json.error?.message ?? json.error
     const bad = Boolean(json.error) || json.success === false || byCode >= 400 || (numeric >= 400 && numeric < 600)
-    if (!bad) continue
+    if (!bad) return null
     const status = byCode >= 400 ? byCode : numeric >= 400 && numeric < 600 ? numeric : 502
-    return chatErrorResponse(status, String(message ?? "堆友返回了错误"), { quota: byCode === 429 })
+    return chatErrorResponse(status, String(message ?? "堆友返回了错误"), { quota: isQuotaCode(rawCode) })
+  }
+  for (const raw of candidates) {
+    let json = null
+    try { json = JSON.parse(raw) } catch { continue }
+    // 上游也可能把错误信封包在数组里：逐个元素认，别整段当空回复。
+    if (Array.isArray(json)) {
+      for (const item of json) {
+        const hit = envelopeError(item)
+        if (hit) return hit
+      }
+      continue
+    }
+    const hit = envelopeError(json)
+    if (hit) return hit
   }
   return null
 }
 
-/** 没有任何有效内容 = 上游的假成功（meta-only SSE 也算）。 */
+/** 没有任何有效内容 = 上游的假成功（meta-only SSE 也算）；纯思维链也算有内容。 */
 export function isEmptyReply(payload) {
   const chunks = Array.isArray(payload) ? payload : []
   const choices = chunks.flatMap((chunk) => (Array.isArray(chunk?.choices) ? chunk.choices : []))
@@ -427,8 +466,9 @@ export function isEmptyReply(payload) {
   return choices.every((choice) => {
     const message = choice?.message ?? choice?.delta ?? {}
     const text = typeof message.content === "string" ? message.content : ""
+    const reasoning = typeof message.reasoning_content === "string" ? message.reasoning_content : ""
     const tools = Array.isArray(message.tool_calls) ? message.tool_calls : []
-    return !text.trim() && !tools.length
+    return !text.trim() && !reasoning.trim() && !tools.length
   })
 }
 
@@ -445,7 +485,7 @@ function sseWithHead(head, reader) {
         return
       }
       try {
-        const { done, value } = await reader.read()
+        const { done, value } = await readWithIdle(reader)
         if (done) { controller.close(); return }
         if (value) controller.enqueue(value)
       } catch (error) {
@@ -456,6 +496,36 @@ function sseWithHead(head, reader) {
       return reader.cancel(reason)
     },
   })
+}
+
+// 上游首字节之后挂死（不再吐任何字节）时，裸 await reader.read() 会永远等下去。
+// 站点正常时会发 ping/heartbeat，120 秒一个字节都没有基本就是死流。
+const STREAM_IDLE_MS = 120_000
+export function readWithIdle(reader, idleMs = STREAM_IDLE_MS) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reader.cancel().catch(() => {})
+      reject(new Error(`堆友流式响应空闲超时（${Math.round(idleMs / 1000)} 秒没有数据）`))
+    }, idleMs)
+    reader.read().then(
+      (chunk) => { clearTimeout(timer); resolve(chunk) },
+      (error) => { clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
+/** 非流式整段读取也要防空闲挂死：复用同一个看门狗，逐块读再拼。 */
+async function readTextWithIdle(response, idleMs = STREAM_IDLE_MS) {
+  if (!response.body) return response.text()
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  for (;;) {
+    const { done, value } = await readWithIdle(reader, idleMs)
+    if (done) break
+    if (value) text += decoder.decode(value, { stream: true })
+  }
+  return text + decoder.decode()
 }
 
 function jsonFromPayload(chunks, model) {
@@ -543,7 +613,7 @@ export function loaderHook() {
           // 流式请求要过滤掉开头的 event:meta 事件，宿主才能解析。
           const ctype = String(response.headers.get("content-type") ?? "")
           if (!wantStream) {
-            const text = await response.text()
+            const text = await readTextWithIdle(response)
             const broken = upstreamErrorFromText(text)
             if (broken) return broken
             const payload = readChatPayload(text)
@@ -555,7 +625,7 @@ export function loaderHook() {
             return reply
           }
           if (!/text\/event-stream/i.test(ctype)) {
-            const text = await response.text()
+            const text = await readTextWithIdle(response)
             const broken = upstreamErrorFromText(text)
             if (broken) return broken
             const payload = readChatPayload(text)
@@ -568,7 +638,7 @@ export function loaderHook() {
           // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
           // 是就换成错误响应，别把错误当正文透传。
           const reader = response.body.getReader()
-          const head = await reader.read()
+          const head = await readWithIdle(reader)
           const headText = head.value ? new TextDecoder().decode(head.value) : ""
           const broken = upstreamErrorFromText(headText)
           if (broken) {

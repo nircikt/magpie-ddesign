@@ -68,3 +68,40 @@ test("multipart 里没有 prompt 时不误判成有 prompt", async () => {
   const parsed = await parseMediaRequest({ body: bytes, headers: { "content-type": contentType } })
   assert.equal(parsed.body.prompt, undefined)
 })
+
+test("multipart 视频字段：参考视频字符串 / 显式首尾帧 / 视频文件都收", async () => {
+  const { bytes, contentType } = await multipartOf((form) => {
+    form.set("prompt", "猫")
+    form.set("model", "ddesign/Wan3.0 (V2V)")
+    form.append("reference_videos", "https://cdn.example/a.mp4")
+    form.append("first_frame_image", "https://cdn.example/first.png")
+    form.append("last_frame_image", "https://cdn.example/last.png")
+    form.append("video", new File([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109])], "a.mp4", { type: "video/mp4" }))
+  })
+  const parsed = await parseMediaRequest({ body: bytes, headers: { "content-type": contentType } })
+  assert.deepEqual(parsed.body.reference_videos, ["https://cdn.example/a.mp4"])
+  assert.deepEqual(parsed.body.first_frame_image, ["https://cdn.example/first.png"])
+  assert.deepEqual(parsed.body.last_frame_image, ["https://cdn.example/last.png"])
+  assert.equal(parsed.files.length, 1)
+  const sources = await filesToSources(parsed.files)
+  assert.equal(sources[0].kind, "video")
+  assert.match(sources[0].name, /\.mp4$/)
+})
+
+test("未知 MIME 的文件按 magic bytes 定扩展名，认不出就拒（不再瞎兜底 png）", async () => {
+  const gif = await multipartOf((form) => {
+    form.set("prompt", "猫")
+    form.append("image", new File([Buffer.from("GIF89a" + "\0".repeat(20))], "image", { type: "" }))
+  })
+  const parsedGif = await parseMediaRequest({ body: gif.bytes, headers: { "content-type": gif.contentType } })
+  const gifSources = await filesToSources(parsedGif.files)
+  assert.match(gifSources[0].name, /\.gif$/)
+  assert.equal(gifSources[0].kind, "image")
+
+  const junk = await multipartOf((form) => {
+    form.set("prompt", "猫")
+    form.append("image", new File([new Uint8Array([1, 2, 3, 4, 5])], "image", { type: "" }))
+  })
+  const parsedJunk = await parseMediaRequest({ body: junk.bytes, headers: { "content-type": junk.contentType } })
+  await assert.rejects(filesToSources(parsedJunk.files), (error) => error.code === "UNSUPPORTED_MEDIA")
+})

@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { clarityOf, normalizeTask, parseSize, ratioOf, resolveImageSize } from "../src/media.mjs"
+import { clarityOf, normalizeTask, parseSize, ratioOf, resolveImageSize, waitForTask } from "../src/media.mjs"
 
 test("parseSize 支持 x / * / X，非法值返回空对象", () => {
   assert.deepEqual(parseSize("1024x1024"), { width: 1024, height: 1024 })
@@ -74,4 +74,21 @@ test("normalizeTask 兼容状态近义词和缺字段", () => {
   assert.equal(normalizeTask({ state: "CANCELLED", status: null }).failed, true)
   assert.equal(normalizeTask({ state: "PROCESSING", status: "SUCCEED" }).done, false)
   assert.equal(normalizeTask({ worksItems: null }).works.length, 0)
+})
+
+test("waitForTask 轮询间隔中取消要立刻退出，不再白等一个 interval", async () => {
+  const real = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ success: true, data: { publicId: "p1", state: "GENERATING", status: "RUNNING" } }), { status: 200, headers: { "content-type": "application/json" } })
+  const controller = new AbortController()
+  const started = Date.now()
+  setTimeout(() => controller.abort(), 100)
+  try {
+    await assert.rejects(
+      waitForTask({ cookie: "sid=x", csrf: "c" }, "p1", { intervalMs: 5000, timeoutMs: 60000, signal: controller.signal }),
+      (error) => error.code === "ABORTED",
+    )
+    assert.ok(Date.now() - started < 2000, "取消应在 2s 内生效，而不是等满 5s interval")
+  } finally {
+    globalThis.fetch = real
+  }
 })

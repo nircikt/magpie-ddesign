@@ -1,5 +1,29 @@
 # 更新记录
 
+## 1.0.6 — 2026-12-11
+
+第四轮全面自检（独立子代理审计 + 主会话逐文件复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。
+
+- **修 P1：V2V 模型带参考图被误判成首帧**。`handleVideo` 原来把通用 `image` / `image_url` / multipart 第一个文件一律当首帧，V2V（`firstFrame:false`）模型收到参考图直接 400 `UNSUPPORTED_FIRST_FRAME`，等于「视频参考」能力对 15 个 V2V 模型全废。现在按模型规格分流：`firstFrame:false` 时通用图进参考图队列；显式 `first_frame_image` 仍按首帧处理（不支持就报错，不悄悄降级）。复现：V2V + `image:["https://…/ref.png"]` 修前 400、修后正常进入上传链路。
+- **修 P2：数字字符串 `"429"` 被误标成额度耗尽**。两处：`upstreamErrorFromText` 用派生状态判 quota（`byCode===429`），`request()` 的 `creditExhausted` 把裸 HTTP 429 一律当欠费。普通限流因此被改写成「余额不足」并打 `credit:"exhausted"`。现在新增 `isQuotaCode()`（只认 QUOTA_CODES），`creditExhausted` 只看额度码 / 文案 / 402，裸 429 保留原文案。
+- **修 P2：`errorResponse` 的 403 / 5xx 缺 `x-magpie-sign-in: kept`**。chat 路径早已补上，媒体 / 堆豆共用的 `errorResponse` 漏了，模型权限错误与站点故障可能被宿主当成登录失效摘账号。现在与 chat 路径一致。
+- **补 P2：SSE 流空闲看门狗**。上游首字节后挂死时 `reader.read()` 永远等下去。新增 `readWithIdle`（120 秒无任何字节即 cancel + 报错），首块与后续 pull 都走它；站点的 ping/heartbeat 会正常重置计时。
+- **修 P3：`waitForTask` 轮询间隔不可取消**。裸 `setTimeout` 让用户取消后最多再白等一个 interval（视频 3 秒）。改 `abortableSleep`，取消立刻抛 `ABORTED`。
+- **修 P3：浏览器登录 profile 清理在 Windows 上可能失败**。`taskkill` 是异步的，300ms 后 Chrome 可能还锁着文件，`rmSync` 一次失败就永久泄漏临时目录。现在最多重试 4 轮。
+- **修 P3：裸 base64 的 GIF / BMP 参考图被拒**。`sniffExt` 只认 PNG/JPEG/WebP/MP4/MOV，GIF/BMP 落 `bin` 被 `UNSUPPORTED_MEDIA` 拦掉，与站点接受范围不符。现在按 magic bytes 补齐。
+- **补契约：免费标记进 `free` 字段**。站点声明 `freeCount>0` 的媒体模型原来只在展示名里带「· 免费N次」，宿主的免费徽章读的是 `free` 字段。现在 `config` 与 `provider.models` 两处都按厂商声明写 `free: true/false`。
+- **修 P1（独立审计）：外部参考图 URL 的状态码泄漏成插件状态码**。CDN 防盗链 / 签名过期回 401 时，`bytesOf` 把外部 401 塞进 `DesignError.status`，`errorResponse` 原样保留且不带 kept——一张图能把整个堆友账号打成登录失效。现在外部下载失败不带外部 status（统一 502 + kept），错误文案保留外部状态供排查。
+- **修 P2（独立审计）：`{url}` 对象参考素材半支持**。`firstMedia` 把 `{url}` 归一化成字符串，但参考列表里还是原始对象，`filter` 去重比不相等：I2V 单张首帧被重复算成额外参考报「最多带 0 张」，V2V 对象参考直接 `EMPTY_MEDIA`。现在 `refSourcesOf` 统一归一化，`bytesOf` 也认 `{url}`。
+- **修 P2（独立审计）：参考图下载没有自己的超时**。CDN 挂死时生成请求永久挂起（站内请求有 30s 超时，唯独外部下载没有）。现在 `bytesOf` 自带 30s 超时（`AbortSignal.any` 合并调用方 signal），超时按 `TIMEOUT` 503 报。
+- **修 P2（独立审计）：multipart 视频请求丢字段**。`reference_videos` / `video` / `ref_video` 字符串、显式 `first_frame_image` / `last_frame_image` / `last_frame_url`、`video` 文件字段原来全不收。现在与 JSON 体同契约；multipart 文件按 magic / MIME 分图 / 视频类别，视频文件进参考视频而不是被当首帧。
+- **修 P3（独立审计）：V2V 只传尾帧报「尾帧必须和首帧一起传」**。模型首尾帧都不支持时这是死路引导。现在先判「支不支持」再判「配对 / 必填」，报 `UNSUPPORTED_LAST_FRAME`。
+- **修 P3（独立审计）：用量 / 目录缓存键只取 cookie 尾 32 字符**。尾段相同的两个账号会串余额 / 串目录。现在改全 cookie 的 sha256 指纹（与 `accountIdOf` 同款）。
+- **修 P3（独立审计）：错误形状两路径不一致**。`errorResponse` 的裸 403/404/401/429 type 仍是 `upstream_error`；chat 路径额度改写不带 `credit:"exhausted"`。现在两边同形状（403 permission_error / 404 model_not_found / 额度打 credit 标记）。
+- **修 P3（独立审计）：数组错误信封 / 纯思维链被当空回复**。`[{code:"CE-011"}]` 原来整段 502「空回复」；只有 `reasoning_content` 的回复也被判空。现在逐个数组元素认错误信封，思维链计入有效内容。
+- **修 P3（独立审计）：未知 MIME 的 multipart 文件瞎兜底成 png**。GIF 字节被标 `image/png` 上传。现在按 magic bytes 定扩展名，认不出直接 `UNSUPPORTED_MEDIA`。
+- **加固（独立审计）**：CDP `readCookies` 的 WebSocket open 补 10s 超时、message 的 `JSON.parse` 包 try/catch（畸形帧不再崩宿主进程）；`sleep()` 正常 resolve 移除 abort 监听；已取消的登录不再 spawn 浏览器；非流式整段读取也走空闲看门狗；`assertMediaName` 文案与扩展名白名单对齐。
+- **回归**：`node --test` 从 93 个用例增至 **113 个，113 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.5 — 2026-12-10
 
 第三轮全面自检（独立代码审计 + stdin 探针复现）后的补丁。先复现、再修、再回归。

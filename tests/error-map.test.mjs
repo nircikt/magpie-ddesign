@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { DesignError, errorResponse, isModelLevelError, isSignInError } from "../src/http.mjs"
+import { DesignError, errorResponse, isModelLevelError, isSignInError, request } from "../src/http.mjs"
 
 async function bodyOf(response) {
   return JSON.parse(await response.text())
@@ -74,4 +74,37 @@ test("其余上游故障 → 502", async () => {
 test("isSignInError 只认登录类码", () => {
   assert.equal(isSignInError(new DesignError("x", { code: "SIGN_IN_REQUIRED" })), true)
   assert.equal(isSignInError(new DesignError("x", { code: "CE-001" })), false)
+})
+
+test("403 / 5xx 标 kept：模型权限与站点故障都不是登录失效", async () => {
+  const forbidden = errorResponse(new DesignError("这个模型要 VIP", { status: 403 }))
+  assert.equal(forbidden.status, 403)
+  assert.equal(forbidden.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal((await forbidden.json()).error.type, "permission_error")
+  const crashed = errorResponse(new DesignError("站点崩了", { status: 500 }))
+  assert.equal(crashed.status, 502)
+  assert.equal(crashed.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("request 层：裸 429 限流信封不得标成 QUOTA_LIMIT，额度信封才标", async () => {
+  const real = globalThis.fetch
+  const credential = { cookie: "sid=x", csrf: "c" }
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false, code: "429", message: "请求过于频繁" }), { status: 429, headers: { "content-type": "application/json" } })
+    const limited = await request(credential, "/api/point/getPoint", { retries: 0 }).catch((error) => error)
+    assert.ok(limited instanceof DesignError)
+    assert.notEqual(limited.code, "QUOTA_LIMIT")
+    assert.equal(limited.status, 429)
+    const body = await (await errorResponse(limited)).json()
+    assert.doesNotMatch(body.error.message, /余额不足/)
+    assert.equal(body.error.credit, undefined)
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false, code: "POINT_NOT_ENOUGH", message: "堆豆不足" }), { status: 200, headers: { "content-type": "application/json" } })
+    const exhausted = await request(credential, "/api/v1/aigc/records/integrateGenerate", { method: "POST", body: {}, retries: 0 }).catch((error) => error)
+    assert.equal(exhausted.code, "QUOTA_LIMIT")
+    assert.equal(exhausted.status, 429)
+    assert.equal(exhausted.retryable, false)
+  } finally {
+    globalThis.fetch = real
+  }
 })

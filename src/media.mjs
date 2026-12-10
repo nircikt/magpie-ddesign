@@ -1,6 +1,7 @@
 // 图片 / 视频生成：走站点自己的 integrateGenerate，轮询 records/detail。
 // 模型目录来自 /v1/aigc/model/listIntegrateModel/new，带尺寸约束（whConfig）。
 
+import { createHash } from "node:crypto"
 import { API } from "./context.mjs"
 import { DesignError, request } from "./http.mjs"
 import { MEDIA_BY_API_ID, MEDIA_MODELS } from "./models.mjs"
@@ -119,7 +120,9 @@ const DIRECTORY_TTL_MS = 5 * 60_000
 const directoryCache = new Map()
 
 export async function mediaDirectory(credential, { signal, force = false } = {}) {
-  const key = String(credential?.cookie ?? "").slice(-32)
+  // 全 cookie 指纹做键：尾 32 字符碰撞的两个账号不能共用目录缓存。
+  const cookie = String(credential?.cookie ?? "")
+  const key = cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
   const hit = directoryCache.get(key)
   if (!force && hit && Date.now() - hit.at < DIRECTORY_TTL_MS) return hit.value
   const value = await listMediaModels(credential, { signal })
@@ -277,12 +280,14 @@ export function checkVideoInput({ apiId, model, prompt, imageCount = 0, videoCou
   const text = checkedPrompt(spec, prompt)
   const images = Math.max(0, Number(imageCount) || 0)
   const videos = Math.max(0, Number(videoCount) || 0)
+  // 先判「模型支不支持」，再判「配对/必填」：V2V 只传尾帧应报 UNSUPPORTED_LAST_FRAME，
+  // 而不是引导用户去补一张模型根本不支持的首帧。
+  if (hasFirstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
+  if (hasLastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
   if (spec?.group === "I2V" && spec.firstFrame === true && !hasFirstFrame) {
     throw new DesignError("这个模型要先传首帧图（image / first_frame_image）", { code: "MISSING_FIRST_FRAME", status: 400 })
   }
   if (hasLastFrame && !hasFirstFrame) throw new DesignError("尾帧必须和首帧一起传", { code: "MISSING_FIRST_FRAME", status: 400 })
-  if (hasFirstFrame && spec?.firstFrame === false) throw new DesignError("这个模型不支持首帧图", { code: "UNSUPPORTED_FIRST_FRAME", status: 400 })
-  if (hasLastFrame && spec?.lastFrame === false) throw new DesignError("这个模型不支持尾帧图", { code: "UNSUPPORTED_LAST_FRAME", status: 400 })
   const imageCap = Number.isFinite(spec?.refImageMax) ? spec.refImageMax : 4
   const videoCap = Number.isFinite(spec?.refVideoMax) ? spec.refVideoMax : 4
   if (images > imageCap) {
@@ -407,6 +412,25 @@ export async function waitForTask(credential, publicId, { intervalMs = 2500, tim
     }
     if (task.failed) throw new DesignError(`生成失败：${publicId}`, { code: "TASK_FAILED", payload: task })
     if (Date.now() - started > timeoutMs) throw new DesignError(`生成超时：${publicId}`, { code: "TASK_TIMEOUT", payload: task })
-    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+    await abortableSleep(intervalMs, signal)
   }
+}
+
+/** 轮询间隔也要能被取消：裸 setTimeout 会让用户取消后最多再白等一个 interval。 */
+function abortableSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DesignError("生成任务已取消", { code: "ABORTED" }))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DesignError("生成任务已取消", { code: "ABORTED" }))
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }

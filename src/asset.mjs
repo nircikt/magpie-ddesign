@@ -49,6 +49,9 @@ export function sniffExt(bytes) {
   if (data.length >= 12 && data.toString("ascii", 4, 8) === "ftyp") {
     return data.toString("ascii", 8, 12).startsWith("qt") ? "mov" : "mp4"
   }
+  // GIF/BMP 也在站点接受的图片类型里，裸 base64 同样要能认出来
+  if (data.length >= 6 && data.toString("ascii", 0, 3) === "GIF") return "gif"
+  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return "bmp"
   return "bin"
 }
 
@@ -56,7 +59,7 @@ export function sniffExt(bytes) {
 export function assertMediaName(fileName) {
   const name = String(fileName ?? "")
   if (!IMAGE_EXT.test(name) && !VIDEO_EXT.test(name)) {
-    throw new DesignError("只支持上传图片（png/jpg/webp）或视频（mp4/mov）作为参考", { code: "UNSUPPORTED_MEDIA" })
+    throw new DesignError("只支持上传图片（png/jpg/webp/gif/bmp/heic）或视频（mp4/mov/webm/m4v）作为参考", { code: "UNSUPPORTED_MEDIA" })
   }
   return name
 }
@@ -113,15 +116,28 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
 }
 
 /** 从 URL / data URL / 裸 base64 取字节。 */
-export async function bytesOf(source, { signal } = {}) {
+export async function bytesOf(source, { signal, timeoutMs = 30_000 } = {}) {
   if (source instanceof Uint8Array || Buffer.isBuffer(source)) return { bytes: Buffer.from(source), mime: "" }
+  // {url} 对象与字符串 URL 同义（firstMedia 归一化前的原始形态也可能流到这里）
+  if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs })
   const text = String(source ?? "").trim()
   if (!text) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const dataUrl = /^data:([^;]+);base64,(.*)$/is.exec(text)
   if (dataUrl) return { bytes: decodeBase64(dataUrl[2]), mime: dataUrl[1] }
   if (/^https?:\/\//i.test(text)) {
-    const response = await fetch(text, { signal })
-    if (!response.ok) throw new DesignError(`参考素材下载失败 ${response.status}`, { code: "MEDIA_FETCH_FAILED", status: response.status })
+    // 外部 CDN 挂死不能把生成请求永久挂起；外部 401/404 是素材问题，不是堆友登录态，
+    // 所以错误不带外部 status（否则 errorResponse 原样保留 401，宿主会摘掉整个账号）。
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    let response
+    try {
+      response = await fetch(text, { signal: combined })
+    } catch (error) {
+      if (signal?.aborted) throw new DesignError("参考素材下载已取消", { code: "ABORTED" })
+      if (error?.name === "TimeoutError" || timeout.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
+      throw new DesignError(`参考素材下载失败：${String(error?.message ?? error)}`, { code: "NETWORK", retryable: true })
+    }
+    if (!response.ok) throw new DesignError(`参考素材下载失败 ${response.status}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED" })
     return { bytes: Buffer.from(await response.arrayBuffer()), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）

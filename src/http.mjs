@@ -40,8 +40,12 @@ function isRetryable(status) {
 
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms)
-    if (signal) signal.addEventListener("abort", () => { clearTimeout(timer); reject(new DesignError("请求已取消", { code: "ABORTED" })) }, { once: true })
+    const onAbort = () => { clearTimeout(timer); reject(new DesignError("请求已取消", { code: "ABORTED" })) }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    if (signal) signal.addEventListener("abort", onAbort, { once: true })
   })
 }
 
@@ -132,6 +136,11 @@ const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRA
 const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
 const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
 
+/** 只有这些码才代表「额度真的没了」；普通数字 429 是限流，不是欠费。 */
+export function isQuotaCode(value) {
+  return QUOTA_CODES.has(String(value ?? "").trim())
+}
+
 /**
  * 把站点的字符串业务码或数字状态码翻成 HTTP 语义。
  * chat 的 200 信封与媒体/堆豆的 DesignError 共用这一张表，避免同一个 CE-011
@@ -153,9 +162,11 @@ export function statusOfCode(value) {
   return 0
 }
 
-/** HTTP 200 信封里的额度类失败，也要当成 429 处理。 */
+/** HTTP 200 信封里的额度类失败，也要当成 429 处理。
+ *  注意：裸 429 本身不算额度耗尽——普通限流也是 429，必须看码/文案，
+ *  否则会把「请求过于频繁」误报成「余额不足」。402 才是天然的欠费语义。 */
 function creditExhausted(payload, status) {
-  if (status === 429 || status === 402) return true
+  if (status === 402) return true
   const code = String(payload?.code ?? "")
   if (QUOTA_CODES.has(code)) return true
   const message = String(payload?.message ?? payload?.detailMessage ?? "")
@@ -172,6 +183,11 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   // 上游 5xx 统一按网关故障 502 报；4xx 保留厂商状态码（429/400/403/404 都有明确语义）
   if (raw === 429 || (raw >= 400 && raw < 500)) status = raw
   let type = "upstream_error"
+  // 厂商状态码自带语义：与 chat 路径同形状（403 权限 / 404 模型 / 401 登录 / 429 限流）
+  if (raw === 401) type = "authentication_error"
+  else if (raw === 403) type = "permission_error"
+  else if (raw === 404) type = "model_not_found"
+  else if (raw === 429) type = "rate_limit_error"
   if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE") {
     status = 401
     type = "authentication_error"
@@ -220,6 +236,8 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   if (status === 429) headers["retry-after"] = "60"
   // 网络/超时不是账号问题，标 kept 免得宿主把账号摘掉
   if (status === 503) headers["x-magpie-sign-in"] = "kept"
+  // 403 是模型级权限（VIP/风控），5xx 是站点故障：都不是登录失效，与 chat 路径同语义。
+  if (status === 403 || status >= 500) headers["x-magpie-sign-in"] = "kept"
   return new Response(JSON.stringify(body), { status, headers })
 }
 

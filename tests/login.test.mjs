@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { accountIdOf, cookieOf, csrfOf, readCredential } from "../src/credential.mjs"
-import { browserCandidates, loginTimeoutMs } from "../src/browser-login.mjs"
+import { browserCandidates, browserLogin, loginTimeoutMs } from "../src/browser-login.mjs"
 import { apiIdOf, MEDIA_MODELS } from "../src/models.mjs"
 
 test("accountIdOf 优先站点 userId，多账号不会撞成同一个 id", () => {
@@ -66,4 +66,10 @@ test("apiIdOf 去掉宿主加的 ddesign/ 前缀，但保留 apiId 自带的斜�
   const media = MEDIA_MODELS[0]
   assert.equal(apiIdOf(`ddesign/${media.id}`), media.apiId)
   assert.equal(apiIdOf("ddesign/03871877c5d311f08f2e00163e00a885"), "03871877c5d311f08f2e00163e00a885")
+})
+
+test("已取消的登录不再闪浏览器窗口（spawn 前就返回）", async () => {
+  const result = await browserLogin({ signal: AbortSignal.abort(), environment: {} })
+  assert.equal(result.type, "failed")
+  assert.equal(result.error, "登录已取消")
 })

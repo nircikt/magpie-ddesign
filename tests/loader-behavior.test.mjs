@@ -5,6 +5,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { DDesignPlugin } from "../index.mjs"
+import { isEmptyReply, readWithIdle, upstreamErrorFromText } from "../src/auth.mjs"
+import { bytesOf } from "../src/asset.mjs"
+import { checkVideoInput } from "../src/media.mjs"
 import { aggregateChat, filterSseStream } from "../src/sse.mjs"
 
 const getAuth = async () => ({ metadata: { cookie: "sid=abc", csrf: "csrf-1" } })
@@ -355,4 +358,204 @@ test("刷新/签到动作成功后要让用量缓存失效，卡片不再显示�
   } finally {
     stub.restore()
   }
+})
+
+const PNG_BYTES = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0))
+
+function stubMediaUpload() {
+  return stubUpstream((url) => {
+    if (url.startsWith("https://cdn.example")) {
+      return new Response(PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } })
+    }
+    return jsonResponse(200, { success: false, message: "probe-stop" })
+  })
+}
+
+test("V2V 模型的 image 是参考图，不是首帧：不能 400 UNSUPPORTED_FIRST_FRAME", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubMediaUpload()
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/Wan3.0 (V2V)",
+      prompt: "猫",
+      image: ["https://cdn.example/ref.png"],
+    })
+    assert.notEqual(response.status, 400)
+    assert.ok(stub.calls.some((call) => call.url.includes("assetCreate")), "参考图应进入上传链路")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("V2V 模型显式 first_frame_image 仍按不支持拒绝，且不上传素材", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubMediaUpload()
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/Wan3.0 (V2V)",
+      prompt: "猫",
+      first_frame_image: "https://cdn.example/ref.png",
+    })
+    assert.equal(response.status, 400)
+    assert.equal((await response.json()).error.code, "UNSUPPORTED_FIRST_FRAME")
+    assert.equal(stub.calls.length, 0)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("I2V（firstFrame:true）的 image 仍当首帧，进入上传链路", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubMediaUpload()
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/Wan3.0 (I2V)",
+      prompt: "猫",
+      image: ["https://cdn.example/ref.png"],
+    })
+    assert.notEqual(response.status, 400)
+    assert.ok(stub.calls.some((call) => call.url.includes("assetCreate")))
+  } finally {
+    stub.restore()
+  }
+})
+
+test("数字字符串 429 是限流不是欠费：不改写余额文案", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { code: "429", message: "请求过于频繁" }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth))
+    assert.equal(response.status, 429)
+    const body = await response.json()
+    assert.doesNotMatch(body.error.message, /余额不足/)
+    assert.equal(body.error.credit, undefined)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("流式空闲看门狗：上游挂死不再永远等下去", async () => {
+  let cancelled = false
+  const deadReader = {
+    read: () => new Promise(() => {}),
+    cancel: async () => { cancelled = true },
+  }
+  const started = Date.now()
+  await assert.rejects(readWithIdle(deadReader, 50), /空闲超时/)
+  assert.ok(Date.now() - started < 1000)
+  assert.equal(cancelled, true)
+  const liveReader = { read: async () => ({ done: true, value: undefined }), cancel: async () => {} }
+  assert.deepEqual(await readWithIdle(liveReader, 50), { done: true, value: undefined })
+})
+
+test("外部 CDN 401 是素材问题：不能把整个堆友账号打成登录失效", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream((url) => {
+    if (url.startsWith("https://cdn.example")) return new Response("denied", { status: 401 })
+    return jsonResponse(200, { success: false, message: "probe-stop" })
+  })
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/images/generations", {
+      model: "ddesign/标准图片模型 (I2I)",
+      prompt: "猫",
+      image: ["https://cdn.example/ref.png"],
+    })
+    assert.equal(response.status, 502)
+    assert.equal(response.headers.get("x-magpie-sign-in"), "kept")
+    assert.equal((await response.json()).error.code, "MEDIA_FETCH_FAILED")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("{url} 对象参考图：I2V 单张首帧不误判超限，V2V 对象参考不报 EMPTY_MEDIA", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubMediaUpload()
+  try {
+    const i2v = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/Wan2.6 (I2V)",
+      prompt: "猫",
+      image: [{ url: "https://cdn.example/first.png" }],
+    })
+    assert.notEqual(i2v.status, 400, `I2V 单张首帧应进上传链路，实得 ${i2v.status}`)
+    const v2v = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/Wan3.0 (V2V)",
+      prompt: "猫",
+      image: [{ url: "https://cdn.example/ref.png" }],
+    })
+    assert.notEqual(v2v.status, 400, `V2V 对象参考应进上传链路，实得 ${v2v.status}`)
+    assert.ok(stub.calls.filter((call) => call.url.includes("assetCreate")).length >= 2)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("用量缓存按全 cookie 指纹：尾 32 字符相同的两个账号不串余额", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream((url, init) => {
+    if (url.includes("getPoint")) {
+      const cookie = String(init?.headers?.cookie ?? "")
+      return jsonResponse(200, { success: true, data: { amount: cookie.includes("uid=1") ? 100 : 999, teamId: "" } })
+    }
+    return jsonResponse(200, { success: true, data: null })
+  })
+  try {
+    const shared = "S".repeat(32)
+    const a = await plugin.auth.usage(async () => ({ metadata: { cookie: `uid=1; sid=${shared}` } }))
+    const b = await plugin.auth.usage(async () => ({ metadata: { cookie: `uid=2; sid=${shared}` } }))
+    assert.equal(a.windows[0].balance, 100)
+    assert.equal(b.windows[0].balance, 999)
+  } finally {
+    stub.restore()
+  }
+})
+
+test("chat 路径额度耗尽也打 credit 标记（与 errorResponse 同形状）", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, { success: false, code: "POINT_NOT_ENOUGH", message: "堆豆不足" }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth))
+    assert.equal(response.status, 429)
+    const body = await response.json()
+    assert.match(body.error.message, /余额不足/)
+    assert.equal(body.error.credit, "exhausted")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("数组错误信封逐个认：CE-011 映射 404，不再当空回复 502", async () => {
+  const response = upstreamErrorFromText('[{"code":"CE-011","message":"没有权限"}]')
+  assert.ok(response)
+  assert.equal(response.status, 404)
+  assert.equal((await response.json()).error.type, "model_not_found")
+})
+
+test("纯思维链回复不算空回复", () => {
+  assert.equal(isEmptyReply([{ choices: [{ delta: { reasoning_content: "在想" } }] }]), false)
+  assert.equal(isEmptyReply([{ choices: [{ delta: { content: "  " } }] }]), true)
+})
+
+test("参考图下载有自己的超时：CDN 挂死不拖死生成请求", async () => {
+  const real = globalThis.fetch
+  // 桩必须响应 abort（真实 fetch 会）：signal 触发时以 reason 拒绝
+  globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+    const signal = init?.signal
+    if (signal?.aborted) return reject(signal.reason)
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+  })
+  try {
+    const started = Date.now()
+    await assert.rejects(bytesOf("https://cdn.example/slow.png", { timeoutMs: 50 }), (error) => error.code === "TIMEOUT")
+    assert.ok(Date.now() - started < 1000)
+  } finally {
+    globalThis.fetch = real
+  }
+})
+
+test("V2V 只传尾帧报 UNSUPPORTED_LAST_FRAME，不再引导补首帧", () => {
+  assert.throws(
+    () => checkVideoInput({ apiId: "", model: "ddesign/Wan3.0 (V2V)", prompt: "猫", hasLastFrame: true }),
+    (error) => error.code === "UNSUPPORTED_LAST_FRAME",
+  )
 })

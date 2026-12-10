@@ -70,6 +70,8 @@ export function configHook() {
         attachment: true,
         reasoning: false,
         tool_call: false,
+        // 站点自己声明的免费次数（freeCount>0）才标 free；判据是厂商声明，不是倍率为 0。
+        free: model.free > 0,
       }
     }
     config.provider[PROVIDER] = {
@@ -111,6 +113,7 @@ export function modelsHook() {
         apiId: model.apiId,
         api: { id: model.apiId, url: AGENT_BASE, npm: SDK },
         status: "active",
+        free: model.free > 0,
         capabilities: {
           reasoning: false,
           attachment: true,

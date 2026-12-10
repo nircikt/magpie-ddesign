@@ -61,14 +61,18 @@ async function readCookies(port) {
   if (!page) return null
   const socket = new WebSocket(page.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true })
-    socket.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")), { once: true })
+    // open 挂死会让整个登录循环停摆（finally 都跑不到），必须有超时
+    const timer = setTimeout(() => reject(new Error("CDP WebSocket 连接超时")), 10_000)
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve() }, { once: true })
+    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP WebSocket 连接失败")) }, { once: true })
   })
   try {
     const cookies = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("CDP 读取超时")), 10_000)
       socket.addEventListener("message", (event) => {
-        const message = JSON.parse(String(event.data))
+        // 所有插件共用宿主进程：畸形帧 JSON.parse 抛出去会崩掉整个 magpie
+        let message = null
+        try { message = JSON.parse(String(event.data)) } catch { return }
         if (message.id !== 1) return
         clearTimeout(timer)
         resolve(message?.result?.cookies ?? [])
@@ -100,6 +104,8 @@ export async function browserLogin({
   onProgress = () => {},
 } = {}) {
   const executable = browserCandidates(environment, platformName)[0]
+  // 已经取消就别再闪一个浏览器窗口出来
+  if (signal?.aborted) return { type: "failed", error: "登录已取消" }
   if (!executable) {
     return {
       type: "failed",
@@ -141,7 +147,15 @@ export async function browserLogin({
         try { child.kill() } catch {}
       }
       await sleep(300)
-      try { rmSync(profile, { recursive: true, force: true }) } catch {}
+      // Windows 上 taskkill 是异步的，Chrome 可能还锁着 profile 文件：多试几轮再放弃。
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          rmSync(profile, { recursive: true, force: true })
+          break
+        } catch {
+          await sleep(400)
+        }
+      }
     })()
     return closing
   }

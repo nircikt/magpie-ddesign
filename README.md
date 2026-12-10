@@ -166,7 +166,7 @@ src/media.mjs            图片与视频生成、轮询
 src/http.mjs             站内 HTTP 客户端（超时、重试、错误码）
 src/credential.mjs       登录态解析、账号 id
 src/hooks.mjs            provider 与模型注册
-tests/                   93 个用例：契约、任务、媒体、登录、行为层
+tests/                   113 个用例：契约、任务、媒体、登录、行为层
 ```
 
 ## License

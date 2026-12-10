@@ -54,6 +54,17 @@ test("免费额度在模型展示名里标出来", async () => {
   for (const model of free) assert.match(model.name, /免费\d次/)
 })
 
+test("免费标记进 config 与 provider.models 两处（宿主免费徽章读 free 字段）", async () => {
+  const plugin = await DDesignPlugin()
+  const config = {}
+  await plugin.config(config)
+  const entries = await plugin.provider.models()
+  for (const model of MEDIA_MODELS) {
+    assert.equal(config.provider.ddesign.models[model.id].free, model.free > 0, `config ${model.id}`)
+    assert.equal(entries[model.id].free, model.free > 0, `models ${model.id}`)
+  }
+})
+
 test("展示名与 apiId 双向可还原", () => {
   const media = MEDIA_MODELS.find((model) => model.id.includes("Qwen-Image"))
   assert.equal(apiIdOf(media.id), media.apiId)
