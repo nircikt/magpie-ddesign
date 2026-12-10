@@ -1,5 +1,22 @@
 # 更新记录
 
+## 1.0.9 — 2026-12-11
+
+第七轮全面自检（独立子代理 audit-111 活代码审计 + 主会话复核 + stdin/本地 TLS 探针复现）。重点抓第六轮修复自身引入的回归：命中 2 处 P2 回归 + 7 处 P3，全部先复现再修。
+
+- **修 P2 回归（1.0.8 引入）：ossPut 外层 guard 误杀活跃上传**。第六轮为兜连接/TLS 挂死加的计时器是「总时长」语义，与 socket idle 语义冲突：慢速上行的大文件在活跃传输中也会被 60s 总闸杀掉。探针：8MB 活跃上传 timeoutMs=1000，旧代码 1004ms 被杀（握手早已完成）；audit-111 独立 32MB 节流探针同证（OLD TIMEOUT@428ms / NEW 200@405ms）。现在 guard 只管连接阶段：secureConnect 即释放（keep-alive 复用按 connecting=false 识别），传输中交回 idle 语义；TLS 握手挂死仍 301ms 准时兜底（timeoutMs=300）。
+- **修 P2 回归（1.0.8 引入）：截断检测误拒合法带尾填充图片**。钉死「JPEG 末 2 字节 FFD9 / PNG 末 8 字节 IEND」把相机尾部填充、motion photo 的 MP4 trailer 当截断拒掉；4KB 窗口版对 MB 级 trailer 仍误拒，且缩略图 EOI 会骗过尾扫假阴放行截断图。现在按结构判定：PNG 走 chunk 链找 IEND（IEND 后任意 trailing 放行）；JPEG 要求 EOI 出现在最后一个 SOS 之后（EXIF 缩略图 EOI 在 APP1 里不算主图完整，熵数据里 FF 必被字节填充）。矩阵探针：clean/小填充/5000B trailer 全放行，截断/缩略图假阴全拒。
+- **修 P2（audit-111）：SSE 工具名前缀真分片被静默丢弃**。第六轮智能合并的隐式 else 把「新片是已累积名前缀」的真分片（"ab"+"a"）丢掉。现在合并规则重写：相等=全量重发 no-op；新片包含已累积=覆盖；其余一律拼接。矩阵：do_+it→do_it、全量×2→get_weather、累积 do_+do_it→do_it、前缀 ab+a→aba 全过。精确重复真分片（"a"+"a"）与全量重发不可区分，属固有歧义留档。
+- **修 P3：sseFromPayload 兜底分支 n>1 丢 choice**。stream:true 上游回裸 JSON 时只发 choices[0]（aggregateChat 已分桶但这里没跟上）。现在全量映射。
+- **修 P3：CDP WebSocket open 超时/失败不 close**。reject 时 socket 还在 CONNECTING，登录轮询每轮泄漏一个 pending 连接。现在失败路径统一 close。
+- **修 P3：AVIF/AVIS 被当 mp4 上传**。ftyp 品牌补 avif/avis→avif，走 UNSUPPORTED_MEDIA 明确拒（站点不接受 avif），不再当 video/mp4 上传废掉参考图。
+- **修 P3：DDESIGN_DEBUG=0 反而打开日志**。非空字符串 truthy；现在只认 "1"。
+- **修 P3：全角数字免费后缀不认**。「· 免费２次」剥离正则补全角数字（modelKnown/apiIdOf 两处）。
+- **修 P3：二进制参考同字节不去重**。refSourcesOf 对 Buffer/Uint8Array 按 sha256 内容指纹去重，顺带清掉归一化后的死分支。
+- **闭环留档项 P3-12：变体规格差异核对**。只读拉取实时目录（零扣费），5 组 × V2V/I2V 共 10 条的 durations/promptMax 与静态表 **0 处不一致**——站点确实按 gameplay 分别下发约束，静态逐变体规格正确，无需修。
+- **回归**：`node --test` 从 133 个用例增至 **139 个，139 通过 / 0 失败**（新增：结构截断矩阵、AVIF、sseFromPayload n>1、工具名前缀分片、TLS 握手挂死、DDESIGN_DEBUG 门控；二进制去重/全角后缀并入既有用例）；`node scripts/check.mjs` 70 / 0。
+- **未修留档**：精确重复真分片与全量重发的固有歧义（需上游「仅首片带 id」类信号区分）；ossPut「活跃慢传 >timeout 仍完成」的单元测试在本机不可移植（localhost 内核缓冲吸收整个 body 使客户端 idle，探针证据见 KNOWN_ISSUES #176）；截断检查只作用于 base64/data-URL 路径（URL 下载与裸 Buffer 不做，设计取舍）。
+
 ## 1.0.8 — 2026-12-11
 
 第六轮全面自检（独立子代理 audit-109 活代码审计 + 主会话复核 + stdin 探针复现）后的补丁。先复现、再修、再回归。

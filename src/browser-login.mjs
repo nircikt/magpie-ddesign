@@ -65,10 +65,12 @@ async function readCookies(port, signal) {
   if (!page) return null
   const socket = new WebSocket(page.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
-    // open 挂死会让整个登录循环停摆（finally 都跑不到），必须有超时
-    const timer = setTimeout(() => reject(new Error("CDP WebSocket 连接超时")), 10_000)
+    // open 挂死会让整个登录循环停摆（finally 都跑不到），必须有超时；
+    // 超时/失败时 socket 还在 CONNECTING，不 close 会每轮泄漏一个 pending 连接（audit-111 P3-3）
+    const fail = (error) => { clearTimeout(timer); try { socket.close() } catch {} reject(error) }
+    const timer = setTimeout(() => fail(new Error("CDP WebSocket 连接超时")), 10_000)
     socket.addEventListener("open", () => { clearTimeout(timer); resolve() }, { once: true })
-    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP WebSocket 连接失败")) }, { once: true })
+    socket.addEventListener("error", () => fail(new Error("CDP WebSocket 连接失败")), { once: true })
   })
   try {
     const cookies = await new Promise((resolve, reject) => {

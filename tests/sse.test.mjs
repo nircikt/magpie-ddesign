@@ -98,3 +98,18 @@ test("aggregateChat 工具名：上游每帧重复全量 name 不拼成双份（
   assert.equal(call.function.name, "get_weather")
   assert.equal(call.function.arguments, '{"city":"BJ"}')
 })
+
+test("aggregateChat 工具名：前缀真分片不被静默丢弃（audit-111 P2-1）", () => {
+  // "ab"+"a"：新片是已累积名的前缀，旧启发式落入隐式 else 被丢；真分片必须拼接
+  const out = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "ab", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "a", arguments: "" } }] } }] },
+  ])
+  assert.equal(out.choices[0].message.tool_calls[0].function.name, "aba")
+  // 累积增长（新片包含已累积）仍覆盖，不拼成 "do_do_it"
+  const grown = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "do_", arguments: "" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "do_it", arguments: "" } }] } }] },
+  ])
+  assert.equal(grown.choices[0].message.tool_calls[0].function.name, "do_it")
+})

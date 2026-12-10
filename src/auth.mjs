@@ -194,7 +194,8 @@ export function refSourcesOf(body) {
     const seen = new Set()
     const out = []
     for (const item of list) {
-      const key = typeof item === "string" ? item : item && typeof item === "object" && typeof item.url === "string" ? `url:${item.url}` : null
+      // normalize 已把 {url} 归一化成字符串；二进制按内容指纹去重（同字节双写不重复上传）
+      const key = typeof item === "string" ? item : Buffer.isBuffer(item) || item instanceof Uint8Array ? `buf:${createHash("sha256").update(item).digest("hex")}` : null
       if (key != null) {
         if (seen.has(key)) continue
         seen.add(key)
@@ -212,7 +213,7 @@ export function refSourcesOf(body) {
 /** 模型名是不是本站认识的：表内展示名、表内 apiId（可能自带 `/`）、站点自己的 32 位 publicId，
  *  或带「· 免费N次」后缀的展示名（与 specOf 的名字解析对齐，audit-109 P3-10）。 */
 export function modelKnown(modelId) {
-  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费\d+次\s*$/, "")
+  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费[0-9０-９]+次\s*$/, "")
   if (!raw) return false
   const hit = (value) => MEDIA_BY_ID.has(value) || MEDIA_BY_API_ID.has(value) || TEXT_BY_API_ID.has(value)
   if (hit(raw)) return true
@@ -563,21 +564,25 @@ function jsonFromPayload(chunks, model) {
 
 function sseFromPayload(chunks, model) {
   const payload = aggregateChat(chunks, { model })
-  const message = payload.choices[0]?.message ?? {}
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : []
-  const chunk = {
-    ...payload,
-    object: "chat.completion.chunk",
-    choices: [{
-      index: 0,
+  // n>1 时每个 choice 都要发出去：aggregateChat 已按 index 分桶，这里只取 [0] 会丢其余分支（audit-111 P3-1）
+  const choices = payload.choices.map((choice) => {
+    const message = choice.message ?? {}
+    const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+    return {
+      index: choice.index ?? 0,
       delta: {
         role: "assistant",
         content: message.content ?? "",
         ...(message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}),
         ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
       },
-      finish_reason: payload.choices[0]?.finish_reason ?? (toolCalls.length ? "tool_calls" : "stop"),
-    }],
+      finish_reason: choice.finish_reason ?? (toolCalls.length ? "tool_calls" : "stop"),
+    }
+  })
+  const chunk = {
+    ...payload,
+    object: "chat.completion.chunk",
+    choices,
   }
   const body = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })

@@ -54,6 +54,9 @@ export function sniffExt(bytes) {
     // HEIC/HEIF 也是 ftyp 容器（heic/heix/hevc/hevx/mif1/msf1），是图片不是视频；
     // 不认出来会被当 mp4 上传成 video/mp4，站点按视频处理直接废掉这张参考图
     if (/^(heic|heix|hevc|hevx|mif1|msf1|heim|heis|hevm|hevs)/i.test(brand)) return "heic"
+    // AVIF/AVIS 也是 HEIF 容器图片；站点不接受 avif，认出来走 UNSUPPORTED_MEDIA 明确拒，
+    // 比当 mp4 上传成 video/mp4 让站点按视频处理强（audit-111 P3-4）
+    if (/^(avif|avis)/i.test(brand)) return "avif"
     return "mp4"
   }
   // GIF/BMP 也在站点接受的图片类型里，裸 base64 同样要能认出来
@@ -114,8 +117,16 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
     signal?.addEventListener("abort", onAbort, { once: true })
     request.setTimeout(timeoutMs, () => request.destroy(new DesignError("素材上传超时", { code: "TIMEOUT", retryable: true })))
     // request.setTimeout 是「socket 连上之后」的 idle 语义，连接建立/TLS 握手挂死它管不到；
-    // 外层独立计时器兜住整个上传生命周期（audit-109 P3-5）
+    // 外层计时器只兜连接阶段：握手完成即释放，传输中交回 idle 语义——
+    // 总时长语义会把慢速上行的大文件在活跃传输中误杀（第七轮自检复现：90% 已传完被杀）
     const guard = setTimeout(() => request.destroy(new DesignError("素材上传超时", { code: "TIMEOUT", retryable: true })), timeoutMs)
+    request.on("socket", (socket) => {
+      const release = () => clearTimeout(guard)
+      // 复用 keep-alive 连接时握手早已完成（connecting=false）；新连接必须等 secureConnect，
+      // getProtocol() 在握手完成前也可能返回配置版本，不能单独当判据
+      if (socket.encrypted && !socket.connecting && socket.getProtocol()) release()
+      else socket.once("secureConnect", release)
+    })
     request.on("error", (error) => {
       clearTimeout(guard)
       signal?.removeEventListener("abort", onAbort)
@@ -169,16 +180,27 @@ function decodeBase64(text) {
   return bytes
 }
 
-/** 4 字符整倍数的截断仍是合法 base64，重编码比对查不出；用格式收尾标记兜底（PNG IEND / JPEG FFD9）。 */
+/** 4 字符整倍数的截断仍是合法 base64，重编码比对查不出；用格式收尾标记兜底（PNG IEND / JPEG EOI）。
+ *  按结构判定而非固定窗口：合法文件常带尾部填充/元数据（motion photo 的 MP4 trailer 可达 MB 级），
+ *  钉死偏移或 4KB 窗口都会误拒（第七轮自检 + audit-111 P3-2）。截断必然破坏结构，检测不受影响。 */
 function assertNotTruncated(bytes) {
   if (bytes.length >= 8 && bytes[0] === 0x89 && bytes.toString("ascii", 1, 4) === "PNG") {
-    if (bytes.length < 12 || bytes.toString("ascii", bytes.length - 8, bytes.length - 4) !== "IEND") {
-      throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+    // 走 chunk 链找 IEND：IEND 后允许任意 trailing 元数据；截断走不到 IEND
+    let off = 8
+    let found = false
+    while (off + 12 <= bytes.length) {
+      const len = bytes.readUInt32BE(off)
+      if (bytes.toString("ascii", off + 4, off + 8) === "IEND") { found = true; break }
+      if (len > bytes.length - off - 12) break
+      off += 12 + len
     }
+    if (!found) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
   } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
-      throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
-    }
+    // EOI 必须出现在最后一个 SOS（扫描起点）之后：EXIF 缩略图的 EOI 在 APP1 里不算主图完整，
+    // 熵编码数据里 FF 必被字节填充，FFD9 只可能是真标记
+    const sos = bytes.lastIndexOf(Buffer.from([0xff, 0xda]))
+    const eoi = bytes.lastIndexOf(Buffer.from([0xff, 0xd9]))
+    if (eoi < 0 || (sos >= 0 && eoi < sos)) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
   }
   return bytes
 }

@@ -855,7 +855,7 @@ export const TEXT_BY_API_ID = new Map(TEXT_MODELS.map((model) => [model.apiId, m
 /** 把模型展示名、分组名、apiId 都还原成站内 apiId；找不到就原样返回（站点自己的 id 直接可用）。
  *  展示名可能带「· 免费N次」后缀（免费模型的 name），先剥掉再查，否则下游拿后缀名下单必 400。 */
 export function apiIdOf(modelId) {
-  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费\d+次\s*$/, "")
+  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费[0-9０-９]+次\s*$/, "")
   const bare = raw.replace(/^[^/]*\//, "")
   if (MEDIA_BY_ID.has(raw)) return MEDIA_BY_ID.get(raw).apiId
   if (MEDIA_BY_ID.has(bare)) return MEDIA_BY_ID.get(bare).apiId

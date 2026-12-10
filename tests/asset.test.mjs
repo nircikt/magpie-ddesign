@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
+import net from "node:net"
 
 import { assertMediaName, extOf, mimeOf, ossAuthorization, ossPut, ossUrl, bytesOf, sniffExt, uploadAsset } from "../src/asset.mjs"
 import { pickClarity, pickCount, pickDuration, pickRatio } from "../src/media.mjs"
@@ -166,4 +167,51 @@ test("pickDuration 取不超过目标的最大允许时长", () => {
   assert.equal(pickDuration([5, 10], 8), 5)
   assert.equal(pickDuration([5, 10], 12), 10)
   assert.equal(pickDuration([], 60), 30)
+})
+
+test("JPEG/PNG 尾部填充不误拒，截断仍拒（第七轮 + audit-111 P3-2）", async () => {
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(data.length)
+    return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)])
+  }
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", Buffer.alloc(13, 3)), chunk("IDAT", Buffer.alloc(40, 4)), chunk("IEND", Buffer.alloc(0))])
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(80, 1), Buffer.from([0xff, 0xd9])])
+  const via = (mime, buf) => bytesOf(`data:${mime};base64,${buf.toString("base64")}`)
+  assert.ok((await via("image/jpeg", jpeg)).bytes.length > 0)
+  assert.ok((await via("image/jpeg", Buffer.concat([jpeg, Buffer.alloc(32, 0)]))).bytes.length > 0, "相机文件常见的尾部填充不应被当截断")
+  assert.ok((await via("image/png", Buffer.concat([png, Buffer.alloc(16, 0)]))).bytes.length > 0)
+  // motion photo 的 MP4 trailer 可达 MB 级：固定窗口会误拒，结构判定放行
+  assert.ok((await via("image/jpeg", Buffer.concat([jpeg, Buffer.alloc(5000, 7)]))).bytes.length > 0, ">4KB trailer 不误拒")
+  assert.ok((await via("image/png", Buffer.concat([png, Buffer.alloc(5000, 7)]))).bytes.length > 0)
+  await assert.rejects(via("image/jpeg", jpeg.subarray(0, jpeg.length - 16)), /不完整或损坏/)
+  await assert.rejects(via("image/png", png.subarray(0, png.length - 16)), /不完整或损坏/)
+  // EXIF 缩略图自带 EOI：主图截断时不能拿缩略图的 EOI 冒充完整
+  const thumb = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(10, 5), Buffer.from([0xff, 0xd9])])
+  const app1Len = Buffer.alloc(2)
+  app1Len.writeUInt16BE(thumb.length + 2)
+  const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00])
+  const truncatedMain = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from([0xff, 0xe1]), app1Len, thumb, sos, Buffer.alloc(50, 6)])
+  await assert.rejects(via("image/jpeg", truncatedMain), /不完整或损坏/, "缩略图 EOI 不算主图完整")
+  assert.ok((await via("image/jpeg", Buffer.concat([truncatedMain, Buffer.from([0xff, 0xd9])]))).bytes.length > 0)
+})
+
+test("sniffExt 认得 AVIF：不当 mp4 上传，走明确拒（audit-111 P3-4）", () => {
+  const avif = Buffer.concat([Buffer.alloc(4), Buffer.from("ftypavif"), Buffer.alloc(16)])
+  assert.equal(sniffExt(avif), "avif")
+  const avis = Buffer.concat([Buffer.alloc(4), Buffer.from("ftypavis"), Buffer.alloc(16)])
+  assert.equal(sniffExt(avis), "avif")
+  assert.throws(() => assertMediaName("ref.avif"), /只支持上传/)
+})
+
+test("ossPut TLS 握手挂死受连接阶段计时器约束（第七轮）", async () => {
+  // TCP 接受但永不讲 TLS：secureConnect 不触发，guard 必须按 timeoutMs 兜底
+  const blackhole = net.createServer(() => {})
+  await new Promise((resolve) => blackhole.listen(0, "127.0.0.1", resolve))
+  const port = blackhole.address().port
+  const started = Date.now()
+  const error = await ossPut(`https://127.0.0.1:${port}/put`, {}, Buffer.from("x"), { timeoutMs: 300 }).catch((e) => e)
+  blackhole.close()
+  assert.equal(error.code, "TIMEOUT")
+  assert.ok(Date.now() - started < 1500, `握手挂死必须及时触发，实际 ${Date.now() - started}ms`)
 })

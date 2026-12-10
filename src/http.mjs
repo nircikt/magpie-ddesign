@@ -29,8 +29,9 @@ export async function readResponseText(response, idleMs = 30_000) {
 // 排查用：只记录「哪个接口、什么状态、凭据形态」，绝不记录凭据内容。
 // 默认静默，DDESIGN_DEBUG=1 时写到 stderr，宿主的插件日志会带出来。
 function debugLog(entry) {
-  // 默认静默：每个失败请求都往宿主日志写一行会刷屏；排查时设 DDESIGN_DEBUG=1 打开
-  if (!process.env.DDESIGN_DEBUG) return
+  // 默认静默：每个失败请求都往宿主日志写一行会刷屏；排查时设 DDESIGN_DEBUG=1 打开。
+  // 只认 "1"：设 "0"/"false" 想关却因非空字符串 truthy 反而打开（audit-111 P3-5）
+  if (process.env.DDESIGN_DEBUG !== "1") return
   try {
     console.error("[ddesign-debug]", JSON.stringify(entry))
   } catch {}

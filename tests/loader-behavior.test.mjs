@@ -305,6 +305,29 @@ test("stream:true 但上游回 JSON 时，tool_calls 不能丢", async () => {
   }
 })
 
+test("stream:true 上游回裸 JSON 且 n>1：SSE 兜底不丢其余 choice（audit-111 P3-1）", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => jsonResponse(200, {
+    id: "c1",
+    choices: [
+      { index: 0, message: { role: "assistant", content: "A" }, finish_reason: "stop" },
+      { index: 1, message: { role: "assistant", content: "B" }, finish_reason: "stop" },
+    ],
+  }))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth), { stream: true, n: 2 })
+    const text = await response.text()
+    const data = text.split(/\r?\n/).find((line) => line.startsWith("data: {"))
+    const chunk = JSON.parse(data.slice(5).trim())
+    assert.equal(chunk.choices.length, 2)
+    assert.equal(chunk.choices[0].delta.content, "A")
+    assert.equal(chunk.choices[1].delta.content, "B")
+    assert.equal(chunk.choices[1].index, 1)
+  } finally {
+    stub.restore()
+  }
+})
+
 test("图片 prompt 超长时先校验，不把参考图传到站点", async () => {
   const plugin = await DDesignPlugin()
   const stub = stubUpstream(() => jsonResponse(200, { success: true, data: {} }))
@@ -621,6 +644,9 @@ test("refSourcesOf 跨字段去重：同一张图双写 image+image_url 只算�
   assert.deepEqual(objForm.images, [url], "{url} 对象与字符串同 URL 也要去重")
   const videos = refSourcesOf({ reference_videos: "https://cdn.example.com/v.mp4", video: "https://cdn.example.com/v.mp4" })
   assert.deepEqual(videos.videos, ["https://cdn.example.com/v.mp4"])
+  const bytes = Buffer.from([1, 2, 3, 4])
+  const bufRefs = refSourcesOf({ image: bytes, image_url: Buffer.from([1, 2, 3, 4]), images: Buffer.from([9, 9]) })
+  assert.equal(bufRefs.images.length, 2, "同字节二进制双写去重，不同字节保留（第七轮）")
 })
 
 test("parseMediaRequest：urlencoded 字符串体不再静默丢成 {}（audit-109 P3-1）", async () => {
@@ -652,4 +678,7 @@ test("带「· 免费N次」后缀的展示名：modelKnown 认识、apiIdOf 还
   assert.equal(apiIdOf("HappyWan (V2V) · 免费2次"), apiIdOf("HappyWan (V2V)"))
   assert.equal(apiIdOf("HappyWan (I2V) · 免费2次"), apiIdOf("HappyWan (I2V)"))
   assert.notEqual(apiIdOf("HappyWan (V2V) · 免费2次"), "HappyWan (V2V) · 免费2次", "后缀名不能原样传给站点下单")
+  // 全角数字后缀也要剥（audit-111 P3-6）
+  assert.equal(modelKnown("HappyWan (V2V) · 免费２次"), true)
+  assert.equal(apiIdOf("HappyWan (I2V) · 免费１０次"), apiIdOf("HappyWan (I2V)"))
 })

@@ -163,3 +163,24 @@ test("readResponseText 空闲看门狗：首字节后上游挂死按 TIMEOUT 报
   assert.equal(error.code, "TIMEOUT")
   assert.ok(Date.now() - started < 2000, "看门狗必须及时触发")
 })
+
+test("DDESIGN_DEBUG 只认 \"1\"：设 0 想关不能反而打开（audit-111 P3-5）", async () => {
+  const stub = async () => new Response(JSON.stringify({ success: false, code: "X", message: "boom" }), { status: 500 })
+  const credential = withFetcher({ cookie: "sid=debug-gate-test" }, stub)
+  const lines = []
+  const origError = console.error
+  console.error = (...args) => lines.push(args.join(" "))
+  const prev = process.env.DDESIGN_DEBUG
+  try {
+    process.env.DDESIGN_DEBUG = "0"
+    await request(credential, "/api/x", { method: "POST", body: {} }).catch(() => {})
+    assert.equal(lines.length, 0, "DDESIGN_DEBUG=0 必须静默")
+    process.env.DDESIGN_DEBUG = "1"
+    await request(credential, "/api/x", { method: "POST", body: {} }).catch(() => {})
+    assert.ok(lines.some((line) => line.includes("[ddesign-debug]")), "=1 打开诊断")
+  } finally {
+    console.error = origError
+    if (prev === undefined) delete process.env.DDESIGN_DEBUG
+    else process.env.DDESIGN_DEBUG = prev
+  }
+})

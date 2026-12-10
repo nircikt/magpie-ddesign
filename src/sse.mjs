@@ -81,12 +81,17 @@ export function aggregateChat(chunks, { model } = {}) {
           if (call?.id) slot.id = String(call.id)
           if (call?.type) slot.type = String(call.type)
           // name 有两种下发形态：真分片（"do_"+"it"）要拼接；上游每帧重复全量 name 则不能拼成双份。
-          // 新片包含已累积内容 → 覆盖（全量/累积重发）；否则按真分片拼接（audit-109 P3-13）
+          // 相等=全量重发（no-op）；新片包含已累积=累积增长（覆盖）；其余一律真分片拼接——
+          // 前缀片（"ab"+"a"）也是真分片，旧启发式会把它静默丢掉（audit-111 P2-1）。
+          // 精确重复的真分片（"a"+"a"）与全量重发不可区分，属固有歧义，留档。
           if (call?.function?.name) {
             const piece = String(call.function.name)
             const current = slot.function.name
-            if (!current || piece.startsWith(current)) slot.function.name = piece
-            else if (!current.startsWith(piece)) slot.function.name = current + piece
+            if (!current) slot.function.name = piece
+            else if (piece !== current) {
+              if (piece.startsWith(current)) slot.function.name = piece
+              else slot.function.name = current + piece
+            }
           }
           if (typeof call?.function?.arguments === "string") slot.function.arguments += call.function.arguments
           message.tool_calls[index] = slot
