@@ -1,6 +1,6 @@
 {
   "name": "magpie-ddesign",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "magpie plugin for 堆友 D.DESIGN：浏览器登录、模型接入、图片与视频生成、每日签到与活动任务。",
   "type": "module",
   "main": "./index.mjs",
@@ -24,7 +24,8 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs"
   },
   "magpie": {
     "name": "堆友",

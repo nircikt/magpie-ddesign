@@ -35,4 +35,7 @@ export const API = {
   taskDetail: "/api/v1/aigc/records/detail",
   myRecords: "/api/v1/aigc/records/listMyRecord",
   generating: "/api/v1/aigc/records/listGenerating",
+  // 参考素材上传（图片参考图 / 视频首尾帧）：create → OSS PUT → confirm
+  assetCreate: "/api/asset/assetCreate",
+  assetConfirm: "/api/asset/assetConfirm",
 }

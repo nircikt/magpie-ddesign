@@ -12,6 +12,7 @@ import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks,
 import { apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, waitForTask } from "./media.mjs"
+import { uploadAssets } from "./asset.mjs"
 
 async function verifyCookie(cookies, { signal } = {}) {
   const credential = { cookie: cookies.cookie, csrf: cookies.csrf }
@@ -30,18 +31,20 @@ function successFromUser(cookies, user) {
   const accountId = accountIdOf(user, cookies.cookie)
   if (!accountId) return null
   const username = String(user?.username ?? user?.nickName ?? accountId)
+  // 凭据必须放顶层 key（宿主据此生成可移除的密钥卡片）；type 最后写，防被 recordOf 覆盖
   return {
-    type: "success",
-    access: cookies.cookie,
     accountId,
+    key: cookies.cookie,
     metadata: {
       cookie: cookies.cookie,
+      csrf: cookies.csrf,
       username,
       nickname: username,
       userId: String(user?.userId ?? ""),
       pointAccountId: String(user?.pointAccountId ?? ""),
       avatar: String(user?.avatar ?? ""),
     },
+    type: "success",
   }
 }
 
@@ -78,7 +81,7 @@ export function methodsHook() {
           if (!user?.userId) return { type: "failed", error: "这段 Cookie 读不到账号，确认是在 d.design 登录后的 Cookie" }
           const success = successFromUser({ cookie, csrf }, user)
           if (!success) return { type: "failed", error: "账号 id 为空，请重试" }
-          return { type: "success", key: cookie, accountId: success.accountId, metadata: success.metadata }
+          return { ...success, key: cookie, metadata: { ...success.metadata, csrf } }
         } catch (error) {
           return { type: "failed", error: String(error?.message ?? error) }
         }
@@ -93,10 +96,17 @@ function planOf(teamId, user) {
   return String(user?.teamName || team || "团队版")
 }
 
+const USAGE_OK_TTL_MS = 60_000
+const USAGE_FAIL_TTL_MS = 5_000
+const usageCache = new Map()
+
 export function usageHook() {
   return async (getAuth) => {
     const credential = readCredential(await getAuth())
     if (!credential.cookie) return { error: "未登录堆友", signIn: "none" }
+    const cacheKey = credential.cookie.slice(-32)
+    const hit = usageCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_FAIL_TTL_MS)) return hit.value
     try {
       const [balance, user, tasks, expiring, recent] = await Promise.all([
         readBalance(credential),
@@ -106,23 +116,24 @@ export function usageHook() {
         readRecent(credential).catch(() => null),
       ])
       const dueToday = expiring?.pointCount ?? (recent?.pointExpireDate && Date.parse(recent.pointExpireDate) - Date.now() < 24 * 3600_000 ? recent.pointCount : null)
+      // 堆豆是钱包余额，站点没有"总额度"：不给 used（0 会被宿主当已用尽），只给 display/balance
       const windows = [
         {
           name: "堆豆",
-          used: 0,
-          limit: Math.max(1, balance.amount),
           amount: balance.amount,
+          balance: balance.amount,
           unit: "堆豆",
           display: `剩余 ${balance.amount} 堆豆`,
+          aside: true,
         },
-        ...(dueToday ? [{ name: "今日到期", textOnly: true, display: `${dueToday} 个今天到期` }] : []),
+        ...(dueToday != null ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
-          textOnly: true,
           display: `可领 ${tasks.filter((task) => !task.finished && task.taskType !== "EVERYDAY").length} / ${tasks.length} 个`,
+          aside: true,
         }] : []),
       ]
-      return {
+      const value = {
         plan: planOf(balance.teamId, user),
         user: String(user?.username ?? balance.userId ?? ""),
         signIn: "kept",
@@ -133,9 +144,14 @@ export function usageHook() {
           { id: "refresh", label: "刷新堆豆" },
         ],
       }
+      usageCache.set(cacheKey, { at: Date.now(), ok: true, value })
+      return value
     } catch (error) {
-      if (isSignInError(error)) return { error: "堆友登录已失效，请重新登录", signIn: "expired" }
-      return { error: String(error?.message ?? error) }
+      const value = isSignInError(error)
+        ? { error: "堆友登录已失效，请重新登录", signIn: "expired" }
+        : { error: String(error?.message ?? error) }
+      usageCache.set(cacheKey, { at: Date.now(), ok: false, value })
+      return value
     }
   }
 }
@@ -156,32 +172,127 @@ function mediaResult(works, extra = {}) {
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 
+/** 从请求体里收集参考素材：兼容 OpenAI 图片接口与本站习惯的字段名。 */
+export function refSourcesOf(body) {
+  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value])
+  return {
+    images: [...pick(body?.image), ...pick(body?.image_url), ...pick(body?.images), ...pick(body?.reference_images), ...pick(body?.init_image)],
+    videos: [...pick(body?.reference_videos), ...pick(body?.video), ...pick(body?.ref_video)],
+  }
+}
+
+/** 宿主会把带图的请求改成 multipart（/images/edits），这里两种体都吃。 */
+export async function parseMediaRequest(init) {
+  const raw = init?.body
+  let headerType = ""
+  try {
+    headerType = String(new Headers(init?.headers).get("content-type") ?? "")
+  } catch {}
+  if (raw == null) return { body: {}, files: [] }
+  if (typeof raw === "string") {
+    try { return { body: JSON.parse(raw), files: [] } } catch { return { body: {}, files: [] } }
+  }
+  if (raw instanceof Uint8Array) {
+    try { return { body: JSON.parse(new TextDecoder().decode(raw)), files: [] } } catch {}
+  }
+  try {
+    const form = await new Response(raw, { headers: { "content-type": headerType || "multipart/form-data" } }).formData()
+    const pickStrings = (...names) => names.flatMap((name) => form.getAll(name)).filter((value) => typeof value === "string" && value)
+    const strOf = (name) => {
+      const value = form.get(name)
+      return typeof value === "string" && value ? value : undefined
+    }
+    const files = [...form.getAll("image"), ...form.getAll("image[]"), ...form.getAll("images"), ...form.getAll("file")]
+      .filter((value) => value && typeof value !== "string" && typeof value.arrayBuffer === "function")
+    return {
+      body: {
+        prompt: strOf("prompt") ?? strOf("input"),
+        model: strOf("model"),
+        n: strOf("n"),
+        size: strOf("size"),
+        ratio: strOf("ratio"),
+        clarity: strOf("clarity"),
+        duration: strOf("duration"),
+        image: pickStrings("image_url", "image_urls"),
+        reference_images: pickStrings("reference_images"),
+      },
+      files,
+    }
+  } catch {
+    return { body: {}, files: [] }
+  }
+}
+
+/** 把 multipart 里的文件转成上传层能吃的形式（字节 + 带扩展的文件名）。 */
+export async function filesToSources(files) {
+  const out = []
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index]
+    if (!file?.arrayBuffer) continue
+    const bytes = Buffer.from(await file.arrayBuffer())
+    const type = String(file.type ?? "")
+    const ext = /png/i.test(type) ? "png" : /jpe?g/i.test(type) ? "jpg" : /webp/i.test(type) ? "webp" : /mp4/i.test(type) ? "mp4" : /mov/i.test(type) ? "mov" : "png"
+    const name = file.name && /\.[a-z0-9]+$/i.test(file.name) ? file.name : `reference-${index + 1}.${ext}`
+    out.push({ bytes, name })
+  }
+  return out
+}
+
 async function handleImage(credential, init) {
-  const body = bodyOf(init) ?? {}
+  const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
   const apiId = apiIdOf(body.model ?? "")
+  const { images } = refSourcesOf(body)
+  const sources = [...images, ...(await filesToSources(files))]
+  const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal }) : []
   const task = await createImage(credential, {
     apiId,
+    model: String(body.model ?? ""),
     prompt: String(body.prompt),
     n: Number(body.n ?? 1),
     size: body.size,
+    ratio: body.ratio,
+    clarity: body.clarity,
+    refs: refs.map((item) => item.fileId),
+    signal: init?.signal,
   })
-  const status = await waitForTask(credential, task.publicId, { intervalMs: 2000, timeoutMs: 600000 })
-  return mediaResult(status.works, { cost: status.costPoint })
+  const status = await waitForTask(credential, task.publicId, { intervalMs: 2000, timeoutMs: 600000, signal: init?.signal })
+  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: refs.length })
 }
 
 async function handleVideo(credential, init) {
-  const body = bodyOf(init) ?? {}
+  const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
   const apiId = apiIdOf(body.model ?? "")
+  const { images, videos } = refSourcesOf(body)
+  const fileSources = await filesToSources(files)
+  // 宿主用 /images/edits 那种 multipart 体时，第一个文件就是首帧
+  const firstFromFiles = fileSources.length ? fileSources[0] : null
+  const firstSource = body.first_frame_image ?? body.image ?? body.image_url ?? firstFromFiles ?? null
+  const lastSource = body.last_frame_image ?? null
+  const rest = [
+    ...images.filter((item) => item !== firstSource),
+    ...videos,
+    ...fileSources.slice(firstFromFiles ? 1 : 0),
+  ]
+  const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal }) : []
+  const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal }) : []
+  const refs = rest.length ? await uploadAssets(credential, rest, { prefix: "ref", signal: init?.signal }) : []
   const task = await createVideo(credential, {
     apiId,
+    model: String(body.model ?? ""),
     prompt: String(body.prompt),
     duration: Number(body.duration ?? body.seconds ?? 5),
     size: body.size,
+    ratio: body.ratio,
+    clarity: body.clarity,
+    refs: refs.map((item) => item.fileId),
+    firstFrame: first?.fileId,
+    lastFrame: last?.fileId,
+    signal: init?.signal,
   })
-  const status = await waitForTask(credential, task.publicId, { intervalMs: 3000, timeoutMs: 900000 })
-  return mediaResult(status.works, { cost: status.costPoint })
+  const status = await waitForTask(credential, task.publicId, { intervalMs: 3000, timeoutMs: 900000, signal: init?.signal })
+  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: refs.length + (first ? 1 : 0) + (last ? 1 : 0) })
 }
 
 function jsonFromPayload(chunks, model) {
@@ -217,7 +328,7 @@ export function loaderHook() {
       fetch: async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
         try {
-          if (/\/images\/generations\b/.test(url)) return await handleImage(credential, init)
+          if (/\/images\/(generations|edits)\b/.test(url)) return await handleImage(credential, init)
           if (/\/videos\/generations\b/.test(url)) return await handleVideo(credential, init)
           if (!/\/chat\/completions\b/.test(url)) return fetch(input, init)
           const headers = new Headers(init?.headers)
@@ -231,11 +342,15 @@ export function loaderHook() {
           }
           let requestBody = init?.body
           let parsedBody = null
+          let requestedModel = ""
           if (typeof requestBody === "string" || requestBody instanceof Uint8Array) {
             try {
               const text = typeof requestBody === "string" ? requestBody : new TextDecoder().decode(requestBody)
               parsedBody = JSON.parse(text)
-              if (parsedBody?.model) parsedBody.model = apiIdOf(String(parsedBody.model))
+              if (parsedBody?.model) {
+                requestedModel = String(parsedBody.model)
+                parsedBody.model = apiIdOf(requestedModel)
+              }
               requestBody = JSON.stringify(parsedBody)
             } catch {}
           }
@@ -257,13 +372,13 @@ export function loaderHook() {
             const text = await response.text()
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            return jsonFromPayload(payload, parsedBody?.model)
+            return jsonFromPayload(payload, requestedModel || parsedBody?.model)
           }
           if (!/text\/event-stream/i.test(ctype)) {
             const text = await response.text()
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            return sseFromPayload(payload, parsedBody?.model)
+            return sseFromPayload(payload, requestedModel || parsedBody?.model)
           }
           return new Response(filterSseStream(response.body), {
             status: 200,

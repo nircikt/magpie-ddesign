@@ -5,6 +5,14 @@
 
 import { WEB_BASE } from "./context.mjs"
 
+// 排查用：只记录「哪个接口、什么状态、凭据形态」，绝不记录凭据内容。
+// 写到 stderr，宿主的插件日志会带出来，排查完可以删掉这一段。
+function debugLog(entry) {
+  try {
+    console.error("[ddesign-debug]", JSON.stringify(entry))
+  } catch {}
+}
+
 export class DesignError extends Error {
   constructor(message, { code, status, payload, retryable = false } = {}) {
     super(message)
@@ -65,6 +73,18 @@ export async function request(credential, path, { method, body, signal, timeoutM
       } catch {
         payload = null
       }
+      if (!response.ok || payload?.success === false) {
+        debugLog({
+          path,
+          verb,
+          status: response.status,
+          code: payload?.code ?? null,
+          message: String(payload?.message ?? "").slice(0, 80),
+          cookieLen: String(credential?.cookie ?? "").length,
+          hasCsrf: Boolean(credential?.csrf),
+          bodyKeys: body && typeof body === "object" ? Object.keys(body) : [],
+        })
+      }
       if (response.status === 401 || payload?.code === "401" || payload?.code === 401) {
         throw new DesignError("堆友登录已失效，请重新登录", { code: "SIGN_IN_REQUIRED", status: response.status, payload })
       }
@@ -97,21 +117,56 @@ export async function request(credential, path, { method, body, signal, timeoutM
   }
 }
 
-/** 给 agent 的错误体：认证类错误用 401，其余 502，body 保持 OpenAI 形状。 */
+// 站点自己的业务码分三类：
+//   - 模型级（模型不存在 / 没有权限 / 已下线）：只搁置这一个模型，别把整账号标记失败
+//   - 请求级（参数不对、素材类型不支持）：400，agent 能自己改参数重试
+//   - 其它：上游故障，502/503
+const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_FOUND", "NO_PERMISSION", "MODEL_OFFLINE"])
+const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST"])
+
+/** 给 agent 的错误体：状态码按错误性质分层，body 保持 OpenAI 形状。 */
 export function errorResponse(error, fallbackMessage = "堆友接口暂时不可用") {
   const design = error instanceof DesignError ? error : null
-  const status = design?.code === "SIGN_IN_REQUIRED" || design?.code === "NO_COOKIE" ? 401 : 502
-  const code = design?.code ?? "upstream_error"
-  return new Response(JSON.stringify({
-    error: {
-      type: status === 401 ? "authentication_error" : "upstream_error",
-      code,
-      message: String(design?.message ?? error?.message ?? fallbackMessage),
-    },
-  }), { status, headers: { "content-type": "application/json" } })
+  const code = String(design?.code ?? "upstream_error")
+  const message = String(design?.message ?? error?.message ?? fallbackMessage)
+  let status = 502
+  const raw = Number(design?.status)
+  // 上游 5xx 统一按网关故障 502 报；4xx 保留厂商状态码（429/400/403/404 都有明确语义）
+  if (raw === 429 || (raw >= 400 && raw < 500)) status = raw
+  let type = "upstream_error"
+  if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE") {
+    status = 401
+    type = "authentication_error"
+  } else if (REQUEST_CODES.has(code)) {
+    status = 400
+    type = "invalid_request_error"
+  } else if (code === "ABORTED") {
+    status = 499
+    type = "cancelled"
+  } else if (code === "TIMEOUT" || code === "NETWORK") {
+    status = 503
+    type = "upstream_unavailable"
+  } else if (MODEL_CODES.has(code)) {
+    status = 404
+    type = "model_not_found"
+  } else if (design?.retryable && status !== 429) {
+    status = 502
+  }
+  // 额度类错误必须同时命中 creditWords + brokeWords，网关才不会按 failRate 指数重试
+  const body = { error: { type, code, message } }
+  if (status === 429) {
+    body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`
+    body.error.credit = "exhausted"
+  }
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 }
 
 /** 登录失效不需要给 agent 看细节，用量卡片直接标 expired。 */
 export function isSignInError(error) {
   return error instanceof DesignError && (error.code === "SIGN_IN_REQUIRED" || error.code === "NO_COOKIE")
+}
+
+/** 模型级错误不算账号问题：用量卡片保持登录态。 */
+export function isModelLevelError(error) {
+  return error instanceof DesignError && MODEL_CODES.has(String(error.code ?? ""))
 }

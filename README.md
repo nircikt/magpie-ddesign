@@ -8,8 +8,8 @@
 |---|---|
 | 登录 | 浏览器登录（手机号 / 扫码），或直接粘贴 Cookie；多账号互不覆盖 |
 | 对话 | OpenAI 兼容的 `/api/agent/v1/chat/completions`，流式与非流式都支持，图片输入随模型能力 |
-| 图片生成 | `/images/generations`，支持 `n`、`size`，自动按模型约束换算比例与清晰度 |
-| 视频生成 | `/videos/generations`，支持 `duration`、`size`，文生视频 |
+| 图片生成 | `/images/generations`，支持 `n`、`size`，按模型自己的白名单纠偏清晰度/比例/张数；`image` / `images` 传参考图（自动上传成站内素材后走图生图） |
+| 视频生成 | `/videos/generations`，支持 `duration`、`size`；`image` 传首帧、`last_frame_image` 传尾帧、`reference_images` 传参考图/参考视频，自动按模型分组传 I2V / V2V |
 | 每日签到 | 每天签到领 80 堆豆，签到结果写进 magpie 的签到记录 |
 | 任务 / 活动 | 读取站内任务列表，一键领取已达成任务的堆豆；活动页一键打开 |
 | 用量卡片 | 剩余堆豆、今日到期、可领任务数，三个按钮：领取任务与签到奖励 / 打开活动页 / 刷新堆豆 |
@@ -79,12 +79,12 @@
 
 图片 7 个：全新imageV2、标准图片模型、全能图片玩法、Seedream 5.0 pro、Qwen-Image 2.0、万相2.7-image、自由灵感模版。
 
-视频 30 个（同名模型按 V2V / I2V 分成两个 id，例如 `Wan3.0 (V2V)` 与 `Wan3.0 (I2V)`）：
+视频 34 个（同名模型按 V2V / I2V 分成两个 id，例如 `Wan3.0 (V2V)` 与 `Wan3.0 (I2V)`）：
 
 | 分组 | 模型 |
 |---|---|
-| V2V（13） | Wan3.0、HappyHorse 1.1、MiniMax H3、Seedance 2.5、HappyHorse 1.0、Wan2.7、Wan2.6、Seedance 2.0 mini、Seedance 2.0 VIP、可灵3.0 Omni、精选视频模型-轻量版、精选视频模型、精选视频模型-增强版 |
-| I2V（17） | 上面 13 个 + 可灵3.0、可灵3.0 Turbo、可灵2.5、海螺2.3 |
+| V2V（15） | Wan3.0、HappyHorse 1.1、MiniMax H3、Seedance 2.5、HappyHorse 1.0、Wan2.7、Wan2.6、HappyWan Prime、HappyWan、Seedance 2.0 mini、Seedance 2.0 VIP、可灵3.0 Omni、精选视频模型-轻量版、精选视频模型、精选视频模型-增强版 |
+| I2V（19） | 上面 15 个 + 可灵3.0、可灵3.0 Turbo、可灵2.5、海螺2.3 |
 
 ## 暂不可用
 
