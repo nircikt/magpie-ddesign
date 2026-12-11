@@ -1,5 +1,22 @@
 # 更新记录
 
+## 1.0.20 — 2026-12-12
+
+第十九轮全面自检（audit-141 独立交叉全读 auth/media/http/asset/browser-login/credential/hooks/points + 主会话新角度探针）。共修 7 处 P3，无 P1/P2。每处均探针复现 + 回归用例 + 变异验证。
+
+- **修 P3（readBalance num() 残留 O4 漏洞）**：1.0.19 的 `num()` 只挡 `null`/`""`，但 `Number("   ")=0`、`Number(true)=1`、`Number([])=0`、`Number([200])=200` 仍把病态形状伪装成合法余额——空白串→0 恰好重新引入 1.0.19 要修的「剩余 0 堆豆」误导。**探针实证**：`amount="   "`→0、`true`→1、`[]`→0、`[200]`→200（契约 O4 要求一律 null）。**修法**：num() 收紧为「只认有限 number 与非空白数字串」，其余（null/bool/数组/空白串/非数字串/NaN/Infinity）一律 null。
+- **修 P3（readExpiring/readRecent 同类漏洞抵达显示）**：二者用 `== null ? null : Number(...)`，`pointCount=true`→1、`[5]`→5 经 usageHook 的 dueToday 显示「1/5 个今天到期」（伪造到期数）。**探针实证**：`readExpiring(true).pointCount=1` + 卡片「1 个今天到期」；`[5]`→「5 个今天到期」。**修法**：提取模块级共享 `numOrNull()`，readBalance/readExpiring/readRecent 三处统一使用，O4 口径一致。
+- **涟漪核查（1.0.19 null 改动安全）**：verifyCookie（auth.mjs:25）只 `await readBalance` 不检查 amount，登录有效性看 readUser.userId + 请求不抛，null 不破坏登录；coinAmount 全仓无消费方；actionHook checkin/claim-all 与 checkinHook 只用 credit 数值（`Number(...) || 0`），不把 balance.amount 参与算术，无 NaN 风险。
+- **新角度探针（非 bug 确认）**：垃圾 n/duration（`"abc"`→NaN）经 pickCount `|| 1`、pickDuration `|| fallback` 兜底落默认，createImage/createVideo body 全来自 pick 函数有限值，无 NaN 泄漏；browser-login.mjs 101-217（取消检查/spawn error 监听/taskkill+重试清理/退避轮询/finally removeEventListener）干净；credential.mjs（75 行，cookieOf 优先级链/normalizeCookie/ csrfOf URIError 守卫/accountIdOf 稳定 id）干净；waitForTask/abortableSleep 取消穿透完整。
+- **P3-2 空串 ratio/clarity 静默降级**：`??` 不覆盖空串，createImage/createVideo 把 `ratio:""`/`clarity:""` 直接传 pick 函数 → 落 list[0]（图片比例变 16_9、视频清晰度降 480P），而非调用方默认 1_1/1K/16_9/720P。media.mjs:149 注释自称「空串回退默认」与代码相反。**探针**：`pickRatio(list,"")="16_9"`、`pickClarity(["480P","720P","1080P"],"")="480P"`。**修法**：createImage/createVideo 入口 `String(x??"").trim()||undefined` 归一，让 ?? 默认值生效。
+- **P3-3 流式路径缺空回复检测（200 空流假成功）**：非流式经 isEmptyReply→502，流式只读首块查错误帧后直接 filterSseStream 透传；上游回空体/meta-only SSE 时给宿主 200 零内容。**探针**：空体/meta-only stream:true→200 空流；同 stub stream:false→502。**修法**：流式分支 peek 到首个内容帧或流结束（readChatPayload+isEmptyReply），全程无内容→chatErrorResponse(502)；有内容用新增 replayStream 把已缓冲块拼回继续透传。正常流首块即含内容时立即放行，零额外延迟。删除被取代的死函数 sseWithHead。
+- **P3-4 verifyCookie 把余额接口瞬时故障判成登录失败**：浏览器登录校验 await readBalance，/getPoint 500/超时→ok:false，而粘贴 Cookie 路径根本不读余额，两路不一致。**探针**：getPoint 500→{ok:false}。**修法**：readBalance 包 try/catch，仅 isSignInError 上抛，其余最坏努力忽略；导出 verifyCookie 供测试。
+- **P3-5 上传链 STS 校验不足 + OSS 403 误报模型权限错**：assetCreate 只校验 accessKeyId，缺 accessKeySecret→ossAuthorization createHmac 抛 ERR_INVALID_ARG_TYPE，Node 内部报文透给 agent（502）；OSS PUT 403→ASSET_UPLOAD_FAILED status=403→errorResponse 映成 permission_error kept，agent 误判模型无权限。**探针**：缺 secret→ERR_INVALID_ARG_TYPE；OSS 403→403 permission_error。**修法**：assetCreate 校验 fileId/accessKeyId/accessKeySecret/bucket/region/key 齐全否则 ASSET_CREATE_FAILED；OSS 直传失败统一 status=502（基础设施故障，不保留厂商 4xx 语义），仅 5xx 可重试。
+- **P3-6 WebM 无 MIME 被误判不支持**：sniffExt 无 EBML 识别，裸 webm 字节→bin→UNSUPPORTED_MEDIA，与错误文案「支持 webm」矛盾；extOf 也缺 webm/gif/bmp MIME 映射。**探针**：`sniffExt(EBML)="bin"`。**修法**：sniffExt 增 `1A 45 DF A3`→webm；extOf 补 video/webm、image/gif、image/bmp。
+- **P3-7 402 欠费丢 credit 标记**：creditExhausted 认 status===402 为欠费，但 errorResponse quota 门只认 429 且给 creditExhausted 传 0，402→upstream_error 无 credit=exhausted，宿主额度卡片不更新。**探针**：402→credit=(none)；对照 429quota→exhausted。**修法**：quota 门扩为 `status===402 || (status===429 && ...)`。
+- **变异验证**：回退 P3-3 空回复守卫 / P3-2 ratio 归一 / P3-7 quota 门 / P3-6 EBML → 对应用例各 RED（fail=1）；P3-1 形状用例、到期数同口径用例亦经变异验证；恢复均 GREEN。
+- **回归**：`node --test` **163 通过 / 0 失败**（153→163，新增 O4 形状/到期同口径/空串默认/流式空回复×2/402 credit/webm sniff/STS 校验/OSS 502/verifyCookie 共 10 例）；`node scripts/check.mjs` **70 / 0**。无乱码。
+
 ## 1.0.19 — 2026-12-12
 
 第十八轮自检的**真实修复 + 对 1.0.18 虚报的纠正**。audit-139 独立交叉全读 models/sse/browser-login/credential/hooks/points，确认无 P1/P2；主会话据其报告核实出一处真实的 O4 一致性缺陷并修复。

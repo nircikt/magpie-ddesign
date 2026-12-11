@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance } from "../src/points.mjs"
+import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance, readExpiring, readRecent } from "../src/points.mjs"
 import { actionHook, usageHook } from "../src/auth.mjs"
 
 const credential = { cookie: "sid=test", csrf: "csrf-test" }
@@ -215,4 +215,45 @@ test("上游没报 amount 时不编造 0：readBalance 给 null、卡片显示�
   const refreshed = await actionHook(fetcher)(getAuth, null, { id: "refresh" })
   assert.match(refreshed.message, /余额未知/, "refresh 文案缺值用描述性兜底")
   assert.doesNotMatch(refreshed.message, /null|剩余 0/, "不得拼出 null 或伪造 0")
+})
+
+test("readBalance num() 严格 O4：空白串/bool/数组一律 null，不伪装成合法余额（audit-141）", async () => {
+  const probe = async (amount) => {
+    const fetcher = async () => usageResponse({ success: true, data: { amount, userId: "u1" } })
+    const b = await readBalance({ cookie: "sid=o4-shapes", csrf: "c", fetcher })
+    return b.amount
+  }
+  assert.equal(await probe(200), 200, "有限 number 正常")
+  assert.equal(await probe("200"), 200, "数字串正常")
+  assert.equal(await probe(" 200 "), 200, "两端空格的数字串正常")
+  assert.equal(await probe(null), null)
+  assert.equal(await probe(undefined), null)
+  assert.equal(await probe(""), null)
+  assert.equal(await probe("   "), null, "空白串不得 Number 成 0")
+  assert.equal(await probe(true), null, "bool 不得 Number 成 1")
+  assert.equal(await probe([]), null, "空数组不得 Number 成 0")
+  assert.equal(await probe([200]), null, "单元素数组不得 Number 成 200")
+  assert.equal(await probe("abc"), null, "非数字串 null")
+  assert.equal(await probe(NaN), null, "NaN null")
+  assert.equal(await probe(Infinity), null, "Infinity null")
+})
+
+test("readExpiring/readRecent 同口径 O4：bool/数组不得伪装成到期数抵达显示（audit-141）", async () => {
+  const mk = (pointCount) => async (url) => {
+    const t = String(url)
+    if (t.includes("getExpiringBalance")) return usageResponse({ success: true, data: { pointCount } })
+    if (t.includes("getPointRecentPoint")) return usageResponse({ success: true, data: { pointCount } })
+    if (t.includes("getPoint")) return usageResponse({ success: true, data: { amount: 100, userId: "u1" } })
+    return usageResponse({ success: true, data: null })
+  }
+  for (const bad of [true, [5], "   ", []]) {
+    const e = await readExpiring({ cookie: "sid=exp-o4", csrf: "c", fetcher: mk(bad) })
+    assert.equal(e.pointCount, null, `readExpiring ${JSON.stringify(bad)} 必须 null`)
+    const r = await readRecent({ cookie: "sid=rec-o4", csrf: "c", fetcher: mk(bad) })
+    assert.equal(r.pointCount, null, `readRecent ${JSON.stringify(bad)} 必须 null`)
+    const usage = await usageHook(mk(bad))(async () => ({ metadata: { cookie: "sid=due-o4-" + JSON.stringify(bad), csrf: "c" } }))
+    assert.equal(usage.windows.some((w) => w.name === "今日到期"), false, `病态 ${JSON.stringify(bad)} 不得显示伪造到期数`)
+  }
+  const ok = await readExpiring({ cookie: "sid=exp-ok", csrf: "c", fetcher: mk(5) })
+  assert.equal(ok.pointCount, 5, "正常数字不受影响")
 })

@@ -23,6 +23,9 @@ export function extOf(name, mime) {
   if (/mp4/i.test(String(mime ?? ""))) return "mp4"
   if (/mov/i.test(String(mime ?? ""))) return "mov"
   if (/heic|heif/i.test(String(mime ?? ""))) return "heic"
+  if (/webm/i.test(String(mime ?? ""))) return "webm"
+  if (/gif/i.test(String(mime ?? ""))) return "gif"
+  if (/bmp/i.test(String(mime ?? ""))) return "bmp"
   return "bin"
 }
 
@@ -63,6 +66,9 @@ export function sniffExt(bytes) {
   // GIF/BMP 也在站点接受的图片类型里，裸 base64 同样要能认出来
   if (data.length >= 6 && data.toString("ascii", 0, 3) === "GIF") return "gif"
   if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return "bmp"
+  // WebM/MKV 是 EBML 容器（1A 45 DF A3）：无 MIME 的裸 base64 视频也要认出来，
+  // 否则落 bin 被 UNSUPPORTED_MEDIA 拒，与错误文案「支持 webm」自相矛盾（audit-141 P3-6）。
+  if (data.length >= 4 && data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) return "webm"
   return "bin"
 }
 
@@ -238,7 +244,11 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
   const created = await request(credential, API.assetCreate, { method: "POST", body: { fileName: name }, signal, retries: 0 })
   const fileId = created?.fileId
   const granted = created?.accessKeyId
-  if (!fileId || !granted) throw new DesignError("素材创建失败：站点没有返回上传凭证", { code: "ASSET_CREATE_FAILED", payload: created })
+  // STS 凭证必须齐全：缺 accessKeySecret 会让 ossAuthorization 的 createHmac 抛
+  // ERR_INVALID_ARG_TYPE，把 Node 内部报文透给 agent；缺 bucket/region/key 同理（audit-141 P3-5）。
+  if (!fileId || !granted || !created?.accessKeySecret || !created?.bucket || !created?.region || !created?.key) {
+    throw new DesignError("素材创建失败：站点没有返回完整上传凭证", { code: "ASSET_CREATE_FAILED", payload: created })
+  }
 
   const date = new Date().toUTCString()
   const authorization = ossAuthorization({
@@ -260,7 +270,10 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
     }).then((response) => ({ status: response.status, ok: response.ok }))
     : await ossPut(ossUrl({ bucket: created.bucket, region: created.region, key: created.key }), { date, "content-type": contentType, ...(created.stsToken ? { "x-oss-security-token": created.stsToken } : {}), authorization }, bytes, { signal })
   if (!(put.status >= 200 && put.status < 300)) {
-    throw new DesignError(`素材上传失败 ${put.status}`, { code: "ASSET_UPLOAD_FAILED", status: put.status, retryable: put.status >= 500 })
+    // OSS 直传失败是上传基础设施故障，不是模型/账号权限：不保留厂商 403/4xx 语义
+    // （否则 errorResponse 把 OSS 403 映成 permission_error kept，agent 误判模型无权限），
+    // 统一 502 upstream_error，仅 5xx 可重试（audit-141 P3-5）。
+    throw new DesignError(`素材上传失败 ${put.status}`, { code: "ASSET_UPLOAD_FAILED", status: 502, retryable: put.status >= 500 })
   }
 
   // confirm 失败时站点已留有素材（无删除端点）：把 fileId 带进错误 payload，便于排查/手工清理

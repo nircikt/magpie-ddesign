@@ -319,8 +319,12 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
   const groups = await mediaDirectory(credential, { signal }).catch(() => null)
   const modelMeta = groups ? findMediaModel(groups, apiId) : null
   const parsed = parseSize(size)
-  const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "1_1")
-  const chosenClarity = pickClarity(spec?.resolutions, clarity ?? (parsed.width ? clarityOf(parsed) : "1K"))
+  // 空串/空白串视为「未提供」：?? 不覆盖 ""，直接传会让 pickRatio/pickClarity 落 list[0]
+  // （图片比例静默变 16_9、视频清晰度静默降 480P），而非调用方默认值（audit-141 P3-2）。
+  const ratioWanted = String(ratio ?? "").trim() || undefined
+  const clarityWanted = String(clarity ?? "").trim() || undefined
+  const chosenRatio = pickRatio(spec?.ratios, ratioWanted ?? ratioOf(parsed) ?? "1_1")
+  const chosenClarity = pickClarity(spec?.resolutions, clarityWanted ?? (parsed.width ? clarityOf(parsed) : "1K"))
   const count = pickCount(spec?.genCounts, n)
   const withRef = refList.length > 0
   const resolved = modelMeta ? resolveImageSize(modelMeta, { clarity: chosenClarity, ratio: chosenRatio, hasReference: withRef }) : null
@@ -372,8 +376,11 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
     hasLastFrame: Boolean(lastFrame),
   })
   const parsed = parseSize(size)
-  const chosenRatio = pickRatio(spec?.ratios, ratio ?? ratioOf(parsed) ?? "16_9")
-  const chosenClarity = pickClarity(spec?.resolutions, clarity ?? "720P")
+  // 空串/空白串视为「未提供」，让 ?? 默认值生效（视频默认 16_9 / 720P），不落 list[0]（audit-141 P3-2）。
+  const ratioWanted = String(ratio ?? "").trim() || undefined
+  const clarityWanted = String(clarity ?? "").trim() || undefined
+  const chosenRatio = pickRatio(spec?.ratios, ratioWanted ?? ratioOf(parsed) ?? "16_9")
+  const chosenClarity = pickClarity(spec?.resolutions, clarityWanted ?? "720P")
   const chosenDuration = pickDuration(spec?.durations, duration, 5)
   const body = {
     modelId: apiId,

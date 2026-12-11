@@ -5,6 +5,7 @@ import { createHash } from "node:crypto"
 import { accountIdOf, cookieOf, csrfOf, readCredential } from "../src/credential.mjs"
 import { browserCandidates, browserLogin, loginTimeoutMs } from "../src/browser-login.mjs"
 import { apiIdOf, MEDIA_MODELS } from "../src/models.mjs"
+import { verifyCookie } from "../src/auth.mjs"
 
 test("accountIdOf 优先站点 userId，多账号不会撞成同一个 id", () => {
   assert.equal(accountIdOf({ userId: "WFuLAn52LD", username: "风化的钛杯梦想豆" }, "sid=a"), "WFuLAn52LD")
@@ -37,6 +38,19 @@ test("readCredential 同时给出 cookie 与 csrf", () => {
   const credential = readCredential({ metadata: { cookie: "sid=1; XSRF-TOKEN=c1" } })
   assert.equal(credential.cookie, "sid=1; XSRF-TOKEN=c1")
   assert.equal(credential.csrf, "c1")
+})
+
+test("verifyCookie：余额接口瞬时故障不判登录失败，登录态错误才失败（audit-141 P3-4）", async () => {
+  const mk = (pointStatus) => async (url) => {
+    const target = String(url)
+    if (target.includes("/api/user/getUser")) return new Response(JSON.stringify({ success: true, data: { userId: "u1", username: "甲" } }), { status: 200, headers: { "content-type": "application/json" } })
+    if (target.includes("/api/point/getPoint")) return new Response(JSON.stringify({ success: false, message: "余额接口炸了" }), { status: pointStatus, headers: { "content-type": "application/json" } })
+    return new Response(JSON.stringify({ success: true, data: null }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const ok500 = await verifyCookie({ cookie: "sid=1", csrf: "c" }, {}, mk(500))
+  assert.equal(ok500.ok, true, "余额 500 不该把已验证的登录判失败（粘贴 Cookie 路径根本不读余额）")
+  const ok401 = await verifyCookie({ cookie: "sid=1", csrf: "c" }, {}, mk(401))
+  assert.equal(ok401.ok, false, "登录态 401 仍须失败")
 })
 
 test("browserCandidates 只返回真实存在的路径，DDESIGN_BROWSER 可指定", () => {

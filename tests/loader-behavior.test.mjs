@@ -545,6 +545,59 @@ test("全角 n/ratio 经 handler NFKC 归一：picNum=2、ratio=9_16 不再静�
   }
 })
 
+test("空串 ratio/clarity 视为未提供：图片默认 1_1/1K、视频默认 16_9/720P，不静默降级（audit-141 P3-2）", async () => {
+  const plugin = await DDesignPlugin()
+  let img = null
+  let vid = null
+  const stub = stubUpstream((url, init) => {
+    if (url.includes("/aigc/records/integrateGenerateVideo")) { vid = JSON.parse(init.body); return jsonResponse(200, { success: true, data: { publicId: "v1" } }) }
+    if (url.includes("/aigc/records/integrateGenerate")) { img = JSON.parse(init.body); return jsonResponse(200, { success: true, data: { publicId: "p1" } }) }
+    if (url.includes("/aigc/records/detail")) return jsonResponse(200, { success: true, data: { state: "FINISHED", worksItems: [{ fileId: "f1" }] } })
+    if (url.includes("/aigc/model/listIntegrateModel")) return jsonResponse(200, { success: true, data: [] })
+    return jsonResponse(200, { success: false, message: "probe-stop" })
+  })
+  try {
+    const r1 = await askMedia(await plugin.auth.loader(getAuth), "/images/generations", { model: "ddesign/Qwen-Image 2.0 (I2I)", prompt: "猫", ratio: "", clarity: "" })
+    assert.equal(r1.status, 200)
+    assert.equal(img.ratio, "1_1", "空串 ratio 应落图片默认 1_1，而非 list[0]=16_9")
+    assert.equal(img.clarity, "1K", "空串 clarity 应落图片默认 1K")
+    const r2 = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", { model: "ddesign/Seedance 2.5 (I2V)", prompt: "猫", ratio: "", clarity: "" })
+    assert.equal(r2.status, 200)
+    assert.equal(vid.ratio, "16_9", "空串 ratio 应落视频默认 16_9")
+    assert.equal(vid.clarity, "720P", "空串 clarity 应落视频默认 720P，而非 list[0]=480P")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("流式空回复/meta-only → 502，不给宿主 200 空流假成功（audit-141 P3-3）", async () => {
+  const plugin = await DDesignPlugin()
+  for (const body of ["", "event:meta\ndata: {\"traceId\":\"x\"}\n\n"]) {
+    const stub = stubUpstream(() => sseResponse(body))
+    try {
+      const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+      assert.equal(response.status, 502, `空流/meta-only 应 502，实得 ${response.status}`)
+      assert.match((await response.json()).error.message, /空回复/)
+    } finally {
+      stub.restore()
+    }
+  }
+})
+
+test("流式有内容仍 200 透传：空回复检测不误伤正常流（audit-141 P3-3）", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubUpstream(() => sseResponse("event:meta\ndata: {\"traceId\":\"x\"}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n"))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    assert.match(text, /你好/, "正常内容须透传")
+    assert.ok(!text.includes("traceId"), "meta 事件须被过滤")
+  } finally {
+    stub.restore()
+  }
+})
+
 test("带空格首帧去重：refImageMax=0 的 I2V 模型不把合法首帧算成额外参考而假 400（audit-133 P2-2）", async () => {
   const plugin = await DDesignPlugin()
   const stub = stubMediaUpload()

@@ -12,6 +12,16 @@
 import { API, DAILY_CHECKIN_ACTION } from "./context.mjs"
 import { request, DesignError } from "./http.mjs"
 
+/** O4 不编造数据：只认有限 number 与非空白数字串；null/bool/数组/空白串一律 null。
+ *  Number("   ")=0、Number(true)=1、Number([])=0、Number([5])=5 都会把病态形状伪装成
+ *  合法余额/到期数，经 usageHook 显示「剩余 0 堆豆」「N 个今天到期」误导用户（audit-141）。 */
+function numOrNull(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null
+  if (typeof value !== "string" || !value.trim()) return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
 export function normalizeTask(task) {
   return {
     actionType: String(task?.code ?? task?.actionType ?? ""),
@@ -102,16 +112,10 @@ export async function claimAll(credential, { signal, tasks } = {}) {
 
 export async function readBalance(credential, { signal } = {}) {
   const balance = await request(credential, API.point, { signal })
-  // O4 不编造数据：上游没给 amount 时返回 null，不伪装成 0——
-  // 0 会让卡片显示「剩余 0 堆豆」误导用户以为额度耗尽（audit-139 轮核实）。
-  const num = (value) => {
-    if (value == null || value === "") return null
-    const n = Number(value)
-    return Number.isFinite(n) ? n : null
-  }
+  // 上游没给 amount 时返回 null，不伪装成 0（卡片会显示「余额未知」而非「剩余 0」）。
   return {
-    amount: num(balance?.amount),
-    coinAmount: num(balance?.coinAmount),
+    amount: numOrNull(balance?.amount),
+    coinAmount: numOrNull(balance?.coinAmount),
     pointAccountId: balance?.pointAccountId ?? null,
     userId: balance?.userId ?? null,
     teamId: String(balance?.teamId ?? ""),
@@ -121,17 +125,17 @@ export async function readBalance(credential, { signal } = {}) {
 export async function readExpiring(credential, { signal } = {}) {
   const data = await request(credential, API.expiring, { signal })
   return {
-    pointCount: data?.pointCount === null || data?.pointCount === undefined ? null : Number(data.pointCount),
-    coinCount: data?.coinCount === null || data?.coinCount === undefined ? null : Number(data.coinCount),
+    pointCount: numOrNull(data?.pointCount),
+    coinCount: numOrNull(data?.coinCount),
   }
 }
 
 export async function readRecent(credential, { signal } = {}) {
   const data = await request(credential, API.recentPoint, { signal })
   return {
-    pointCount: data?.pointCount == null ? null : Number(data.pointCount),
+    pointCount: numOrNull(data?.pointCount),
     pointExpireDate: data?.pointExpireDate ?? null,
-    coinCount: data?.coinCount == null ? null : Number(data.coinCount),
+    coinCount: numOrNull(data?.coinCount),
     coinExpireDate: data?.coinExpireDate ?? null,
   }
 }

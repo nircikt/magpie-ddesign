@@ -263,7 +263,9 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   }
   // 只有真的额度耗尽才改写文案并打 credit 标记；普通限流保留站点原文案。
   if (status === 429 && type === "upstream_error") type = "rate_limit_error"
-  const quota = status === 429 && (QUOTA_CODES.has(code) || CREDIT_WORDS.test(message) || creditExhausted(design?.payload, 0))
+  // 402 是天然欠费语义（creditExhausted 也认 402），必须与 429 额度耗尽同样打 credit 标记，
+  // 否则宿主收不到 credit=exhausted、账号额度卡片不更新（audit-141 P3-7）。
+  const quota = status === 402 || (status === 429 && (QUOTA_CODES.has(code) || CREDIT_WORDS.test(message) || creditExhausted(design?.payload, 0)))
   const body = { error: { type, code, message } }
   if (quota) {
     body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`

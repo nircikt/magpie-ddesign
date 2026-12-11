@@ -50,6 +50,47 @@ test("extOf/mimeOf 覆盖图片与视频", () => {
   assert.equal(mimeOf("m4v"), "video/mp4")
 })
 
+test("WebM EBML 裸字节认成 webm；extOf 补 webm/gif/bmp MIME（audit-141 P3-6）", () => {
+  const ebml = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f])
+  assert.equal(sniffExt(ebml), "webm", "无 MIME 的 webm 不得落 bin 被 UNSUPPORTED_MEDIA 拒（与错误文案支持 webm 矛盾）")
+  assert.equal(extOf("noext", "video/webm"), "webm")
+  assert.equal(extOf("noext", "image/gif"), "gif")
+  assert.equal(extOf("noext", "image/bmp"), "bmp")
+})
+
+test("STS 凭证不全 → ASSET_CREATE_FAILED，不泄漏 Node 内部 TypeError（audit-141 P3-5）", async () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    // 缺 accessKeySecret：旧版会在 ossAuthorization 的 createHmac 抛 ERR_INVALID_ARG_TYPE
+    if (target.includes("assetCreate")) return new Response(JSON.stringify({ success: true, data: { fileId: "f1", accessKeyId: "ak", bucket: "b", region: "r", key: "k.png" } }), { status: 200 })
+    throw new Error(`unexpected ${target}`)
+  }
+  try {
+    await assert.rejects(
+      () => uploadAsset({ cookie: "sid=t", csrf: "c" }, png, { fileName: "r-1", fetcher: async () => ({ status: 200, ok: true }) }),
+      (e) => e.code === "ASSET_CREATE_FAILED",
+    )
+  } finally { globalThis.fetch = original }
+})
+
+test("OSS 直传 403 → 502 ASSET_UPLOAD_FAILED，不误报模型 permission_error（audit-141 P3-5）", async () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.includes("assetCreate")) return new Response(JSON.stringify({ success: true, data: { fileId: "f1", accessKeyId: "ak", accessKeySecret: "sk", bucket: "b", region: "r", key: "k.png", stsToken: "s" } }), { status: 200 })
+    throw new Error(`unexpected ${target}`)
+  }
+  try {
+    await assert.rejects(
+      () => uploadAsset({ cookie: "sid=t", csrf: "c" }, png, { fileName: "r-1", fetcher: async () => ({ status: 403, ok: false }) }),
+      (e) => e.code === "ASSET_UPLOAD_FAILED" && e.status === 502,
+    )
+  } finally { globalThis.fetch = original }
+})
+
 test("assertMediaName 拒绝非图片/视频", () => {
   assert.equal(assertMediaName("ref-1.png"), "ref-1.png")
   assert.equal(assertMediaName("clip.mov"), "clip.mov")

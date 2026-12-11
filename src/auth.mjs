@@ -16,13 +16,15 @@ import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, wai
 import { fetcherOf, withFetcher } from "./fetch-impl.mjs"
 import { sniffExt, uploadAssets } from "./asset.mjs"
 
-async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
+export async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
   const credential = { cookie: cookies.cookie, csrf: cookies.csrf }
   credential.fetcher = typeof fetcher === "function" ? fetcher : null
   try {
     const user = await readUser(credential, { signal })
     if (!user?.userId) return { ok: false, error: "登录成功但没读到账号信息，请重试一次" }
-    await readBalance(credential, { signal })
+    // 余额接口只是热身：它的瞬时 500/超时不该把已验证的登录判失败（粘贴 Cookie 路径根本不读余额）。
+    // 只有登录态错误才上抛，其余最坏努力忽略，两条登录路径口径一致（audit-141 P3-4）。
+    try { await readBalance(credential, { signal }) } catch (balanceError) { if (isSignInError(balanceError)) throw balanceError }
     return { ok: true, account: user }
   } catch (error) {
     if (isSignInError(error)) return { ok: false, error: "还没有登录完成" }
@@ -520,22 +522,17 @@ export function isEmptyReply(payload) {
   })
 }
 
-/** 首块已经读掉了，拼回去继续当流。 */
-function sseWithHead(head, reader) {
-  let pending = head
+/** 空回复 peek 时已读掉若干块：按序拼回这些块，再接着读剩余流（done 表示 peek 时流已结束）。 */
+function replayStream(buffered, reader, done) {
+  let index = 0
   return new ReadableStream({
     async pull(controller) {
-      if (pending) {
-        const chunk = pending
-        pending = null
-        if (chunk.value) controller.enqueue(chunk.value)
-        if (chunk.done) controller.close()
-        return
-      }
+      if (index < buffered.length) { controller.enqueue(buffered[index++]); return }
+      if (done) { controller.close(); return }
       try {
-        const { done, value } = await readWithIdle(reader)
-        if (done) { controller.close(); return }
-        if (value) controller.enqueue(value)
+        const chunk = await readWithIdle(reader)
+        if (chunk.done) { controller.close(); return }
+        if (chunk.value) controller.enqueue(chunk.value)
       } catch (error) {
         controller.error(error)
       }
@@ -701,14 +698,28 @@ export function loaderHook(fetcher = null) {
           // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
           // 是就换成错误响应，别把错误当正文透传。
           const reader = response.body.getReader()
-          const head = await readWithIdle(reader)
-          const headText = head.value ? new TextDecoder().decode(head.value) : ""
-          const broken = upstreamErrorFromText(headText)
-          if (broken) {
-            await reader.cancel().catch(() => {})
-            return broken
+          // 空回复检测：流式与非流式同口径。peek 到首个内容帧或流结束；全程无内容
+          // （空体 / meta-only / 全空 delta）→ 502，别给宿主 200 空流假成功（audit-141 P3-3）。
+          const decoder = new TextDecoder()
+          const buffered = []
+          let acc = ""
+          let sawContent = false
+          let streamDone = false
+          let cur = await readWithIdle(reader)
+          for (;;) {
+            if (cur.value) { buffered.push(cur.value); acc += decoder.decode(cur.value, { stream: true }) }
+            const payload = readChatPayload(acc)
+            if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
+            const broken = upstreamErrorFromText(acc)
+            if (broken) { await reader.cancel().catch(() => {}); return broken }
+            if (cur.done) { streamDone = true; break }
+            cur = await readWithIdle(reader)
           }
-          return new Response(filterSseStream(sseWithHead(head, reader)), {
+          if (!sawContent) {
+            await reader.cancel().catch(() => {})
+            return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+          }
+          return new Response(filterSseStream(replayStream(buffered, reader, streamDone)), {
             status: 200,
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
           })

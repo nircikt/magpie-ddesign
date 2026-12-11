@@ -37,6 +37,14 @@ test("网络/超时 → 503，取消 → 499", async () => {
   assert.equal(errorResponse(new DesignError("取消", { code: "ABORTED" })).status, 499)
 })
 
+test("402 欠费 → credit=exhausted，与 429 额度耗尽同口径（audit-141 P3-7）", async () => {
+  const response = errorResponse(new DesignError("账户欠费", { status: 402 }))
+  assert.equal(response.status, 402)
+  const body = await bodyOf(response)
+  assert.equal(body.error.credit, "exhausted", "402 是天然欠费语义，必须打 credit 标记供宿主更新额度卡片")
+  assert.match(body.error.message, /额度不足/, "欠费文案须改写")
+})
+
 test("429 的文案同时含额度与充值词，避免网关指数重试", async () => {
   const response = errorResponse(new DesignError("请求过于频繁", { status: 429, retryable: true }))
   assert.equal(response.status, 429)
