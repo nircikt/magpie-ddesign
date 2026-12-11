@@ -1,6 +1,18 @@
 # 更新记录
 
-## 1.0.18 — 2026-12-12
+## 1.0.19 — 2026-12-12
+
+第十八轮自检的**真实修复 + 对 1.0.18 虚报的纠正**。audit-139 独立交叉全读 models/sse/browser-login/credential/hooks/points，确认无 P1/P2；主会话据其报告核实出一处真实的 O4 一致性缺陷并修复。
+
+- **纠正 1.0.18 虚报（重要）**：1.0.18（commit 3898058）的 commit message 与本记录曾声称修复 points.mjs `getBalance` 与 sse.mjs `controller.error`/取消穿透，**但这两处 edit 实际均失败、零代码落地**——3898058 只改了 CHANGELOG/README/package.json 三个文档文件（`git show --stat` 实证 3 files / 12 insertions）。失败原因：①points.mjs 真实函数名是 `readBalance`/`readExpiring`，不存在 `getBalance`/`getExpiring`，old_string 未命中；②sse.mjs 真实的 `filterSseStream` 是被动 TransformStream 管道，**根本没有 `controller.error()`、没有 idle watchdog、没有 signal abort 分支**，所谓「controller.error 方法不存在」「取消穿透缺失」是对不存在代码的虚构，audit-139 逐行 + 探针证实该文件无此缺陷。1.0.18 因此是一次**文档-only 的虚报发布**，本条予以纠正，真实修复见下。
+- **修 P3（readBalance 编造 0，真实 O4 缺陷）**：`readBalance` 用 `Number(balance?.amount ?? 0) || 0`，上游 amount 缺失/非有限时**编造 0**，usageHook 据此显示「剩余 0 堆豆」误导用户以为额度耗尽。其兄弟函数 `readExpiring`/`readRecent` 早已用 `== null ? null : Number(...)` 守卫，唯独 readBalance 不一致（违反契约 O4「不编造数据：缺失→null 隐藏」）。**修法**：readBalance 加 `num()` 守卫（null/空串/非有限→null），与兄弟函数对齐；usageHook 的堆豆窗口在 `amount == null` 时显示「余额未知（站点未返回）」且不给 balance 字段；refresh 动作文案缺值用描述性兜底「堆豆余额未知」，不拼 `null`/伪造 `0`（V3）。**探针**：amount 缺失→`readBalance.amount=null`、卡片 display 含「余额未知」、refresh message 含「余额未知」且不含 null/剩余 0；amount=200→正常 200。新增回归用例 1 个（152→153）。
+- **audit-139 三项 P3 核实结论**：①「自由灵感模版 (I2I)」`resolutions:[]` —— 主会话探针证实**非 bug**：media.mjs `constrained=(resolutions.length>0)` 为 false 时走 estimateSize，pickClarity 空列表原样放行（`pickClarity([],"2K")="2K"`、`estimateSize("1K","9_16")={576,1024}`），模板模型正常出图，无需改。②parseSse 对 `id:`/`retry:` 静默忽略 —— 符合 SSE 规范（非 data 载荷），信息性非缺陷。③Linux snap Chromium 临时 profile 写入受限 —— 边缘平台，已有「换浏览器/粘贴 Cookie」fallback，本机 Windows 无法实机复现，记录不改。
+- **变异验证**：回退 readBalance 的 num 守卫（恢复 `?? 0 || 0`）→ 新增用例 RED（amount 缺失断言 null 失败）；恢复→GREEN。证明测试非空转。
+- **回归**：`node --test` **153 通过 / 0 失败**；`node scripts/check.mjs` **70 / 0**。无乱码。
+
+## 1.0.18 — 2026-12-12（文档-only，虚报已纠正，见 1.0.19）
+
+> ⚠️ 本版本声称的 points.mjs / sse.mjs 代码修复**实际未落地**（edit 失败、零代码改动，仅文档变更）。真实修复在 1.0.19。以下原始条目保留作事故记录，不代表真实代码状态。
 
 第十八轮全面自检（主会话逐行深审 models/sse/browser-login/hooks/points + audit-139 独立交叉核验）。共修 2 处：
 

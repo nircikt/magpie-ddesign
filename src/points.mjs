@@ -102,9 +102,16 @@ export async function claimAll(credential, { signal, tasks } = {}) {
 
 export async function readBalance(credential, { signal } = {}) {
   const balance = await request(credential, API.point, { signal })
+  // O4 不编造数据：上游没给 amount 时返回 null，不伪装成 0——
+  // 0 会让卡片显示「剩余 0 堆豆」误导用户以为额度耗尽（audit-139 轮核实）。
+  const num = (value) => {
+    if (value == null || value === "") return null
+    const n = Number(value)
+    return Number.isFinite(n) ? n : null
+  }
   return {
-    amount: Number(balance?.amount ?? 0) || 0,
-    coinAmount: Number(balance?.coinAmount ?? 0) || 0,
+    amount: num(balance?.amount),
+    coinAmount: num(balance?.coinAmount),
     pointAccountId: balance?.pointAccountId ?? null,
     userId: balance?.userId ?? null,
     teamId: String(balance?.teamId ?? ""),

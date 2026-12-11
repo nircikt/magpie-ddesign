@@ -197,3 +197,22 @@ test("usage：签到进行中的并发读不把旧余额缓存 60s（audit-109 P
   const after = await usageHook(fetcher)(getAuth)
   assert.equal(after.windows[0].balance, 180, "动作结束后必须失效缓存重读，不能沿用动作中的旧值")
 })
+
+test("上游没报 amount 时不编造 0：readBalance 给 null、卡片显示余额未知、refresh 不拼 null（O4/V3）", async () => {
+  const fetcher = async (url) => {
+    const target = String(url)
+    if (target.includes("getPoint")) return usageResponse({ success: true, data: { userId: "u1" } })
+    if (target.includes("getExpiringBalance")) return usageResponse({ success: true, data: { pointCount: 0 } })
+    if (target.includes("queryPointTaskNew")) return usageResponse({ success: true, data: [] })
+    return usageResponse({ success: true, data: null })
+  }
+  const getAuth = async () => ({ metadata: { cookie: "sid=balance-null-test", csrf: "c" } })
+  const balance = await readBalance({ cookie: "sid=balance-null-test", csrf: "c", fetcher })
+  assert.equal(balance.amount, null, "缺失 amount 必须是 null 而非 0")
+  const usage = await usageHook(fetcher)(getAuth)
+  assert.equal(usage.windows[0].balance, undefined, "未知余额不给 balance 字段")
+  assert.match(usage.windows[0].display, /余额未知/, "卡片显示余额未知而非剩余 0")
+  const refreshed = await actionHook(fetcher)(getAuth, null, { id: "refresh" })
+  assert.match(refreshed.message, /余额未知/, "refresh 文案缺值用描述性兜底")
+  assert.doesNotMatch(refreshed.message, /null|剩余 0/, "不得拼出 null 或伪造 0")
+})

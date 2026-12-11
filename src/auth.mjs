@@ -136,13 +136,16 @@ export function usageHook(fetcher = null) {
       // 堆豆是钱包余额，站点没有"总额度"：只给 display/balance，
       // 连 amount 也不给——宿主见到 amount 没 limit 时会自己推算 used，反而算出"已用尽"。
       const windows = [
-        {
-          name: "堆豆",
-          balance: balance.amount,
-          unit: "堆豆",
-          display: `剩余 ${balance.amount} 堆豆`,
-          aside: true,
-        },
+        // 上游没报余额时不编造 0：显示「余额未知」且不给 balance 字段（O4/V3）。
+        balance.amount != null
+          ? {
+              name: "堆豆",
+              balance: balance.amount,
+              unit: "堆豆",
+              display: `剩余 ${balance.amount} 堆豆`,
+              aside: true,
+            }
+          : { name: "堆豆", display: "余额未知（站点未返回）", aside: true },
         ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
@@ -745,7 +748,9 @@ export function actionHook(fetcher = null) {
       try {
         const [balance, expiring] = await Promise.all([readBalance(credential, { signal }), readExpiring(credential, { signal }).catch(() => null)])
         const due = expiring?.pointCount ? `，${expiring.pointCount} 个今天到期` : ""
-        return { message: `剩余 ${balance.amount} 堆豆${due}` }
+        // 缺值用描述性兜底，不拼「剩余 null/0 堆豆」（V3）
+        const amountText = balance.amount != null ? `剩余 ${balance.amount} 堆豆` : "堆豆余额未知（站点未返回）"
+        return { message: `${amountText}${due}` }
       } catch (error) {
         return { message: `读余额失败：${String(error?.message ?? error)}` }
       }
