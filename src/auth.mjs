@@ -336,7 +336,7 @@ async function handleImage(credential, init) {
   const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
   if (!modelKnown(body.model)) return modelNotFound(body.model ?? "(空)")
-  if (body.n !== undefined && body.n !== null && body.n !== "" && Number(body.n) < 1) {
+  if (body.n !== undefined && body.n !== null && body.n !== "" && Number(String(body.n).normalize("NFKC")) < 1) {
     return new Response(JSON.stringify({ error: { type: "invalid_request", message: "n 至少是 1" } }), { status: 400, headers: { "content-type": "application/json" } })
   }
   const apiId = apiIdOf(body.model ?? "")
@@ -349,7 +349,7 @@ async function handleImage(credential, init) {
     apiId,
     model: String(body.model ?? ""),
     prompt: String(body.prompt),
-    n: Number(body.n ?? 1),
+    n: Number(String(body.n ?? 1).normalize("NFKC")),
     size: body.size,
     ratio: body.ratio,
     clarity: body.clarity,
@@ -403,7 +403,7 @@ async function handleVideo(credential, init) {
     apiId,
     model: String(body.model ?? ""),
     prompt: String(body.prompt),
-    duration: Number(body.duration ?? body.seconds ?? 5),
+    duration: Number(String(body.duration ?? body.seconds ?? 5).normalize("NFKC")),
     size: body.size,
     ratio: body.ratio,
     clarity: body.clarity,
@@ -428,11 +428,13 @@ export function firstMedia(...candidates) {
       continue
     }
     if (typeof item === "string") {
-      if (item.trim()) return item
+      // 返回 trim 后串：与 refSourcesOf 的 trim 口径一致，否则带空格首帧去重键不等，
+      // handleVideo 把单张合法首帧算成额外参考，refImageMax=0 的 I2V 模型假 400（audit-133 P2-2）。
+      if (item.trim()) return item.trim()
       continue
     }
     if (typeof item === "object") {
-      if (typeof item.url === "string" && item.url.trim()) return item.url
+      if (typeof item.url === "string" && item.url.trim()) return item.url.trim()
       if (item.bytes && item.bytes.length) return item
     }
   }

@@ -17,9 +17,10 @@ const FAILED_STATES = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELL
 const FAILED_STATUS = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
 const upper = (value) => String(value ?? "").trim().toUpperCase()
 
-/** 表格里常见的 size 写法 -> {width,height}；兼容 "1024x1024"、"1024*1024"、"1024X1024"。 */
+/** 表格里常见的 size 写法 -> {width,height}；兼容 "1024x1024"、"1024*1024"、"1024X1024"、全角 "１０２４ｘ１０２４"。 */
 export function parseSize(size) {
-  const match = /^\s*(\d{2,5})\s*[x*X×]\s*(\d{2,5})\s*$/.exec(String(size ?? ""))
+  // NFKC 先把全角数字/ｘ 归一成 ASCII，否则正则 \d 不认全角，size 提示被静默丢弃（audit-133）
+  const match = /^\s*(\d{2,5})\s*[x*X×]\s*(\d{2,5})\s*$/.exec(String(size ?? "").normalize("NFKC"))
   return match ? { width: Number(match[1]), height: Number(match[2]) } : {}
 }
 
@@ -144,8 +145,9 @@ export function pickAllowed(allowed, wanted, fallback) {
 export function pickRatio(allowed, wanted) {
   const list = Array.isArray(allowed) ? allowed : []
   // 归一分隔符：OpenAI 客户端常传 9:16 / 9/16 / 9x16，只认下划线会把竖屏解析成 NaN→list[0] 横屏，
-  // 静默出错误方向（audit-129）。与 parseSize 接受 x*X× 口径对齐；空串回退默认而非 list[0]。
-  const text = String(wanted ?? "").trim().replace(/[:/xX×]/g, "_")
+  // 静默出错误方向（audit-129）。NFKC 再收口全角 ９：１６/９／１６/９ｘ１６（Number("９")=NaN，audit-133）；
+  // 与 parseSize 接受 x*X× 口径对齐；空串回退默认而非 list[0]。
+  const text = String(wanted ?? "").normalize("NFKC").trim().replace(/[:/xX×]/g, "_")
   if (!list.length) return text || "1_1"
   if (list.includes(text)) return text
   const [tw, th] = text.split("_").map(Number)
@@ -167,8 +169,9 @@ const CLARITY_ORDER = ["480P", "720P", "768P", "1080P", "1K", "2K", "4K"]
 /** 清晰度：在合法值里找数值最接近的（1K/2K/4K 与 480P/720P/1080P 各自成序列）。 */
 export function pickClarity(allowed, wanted) {
   const list = Array.isArray(allowed) ? allowed.filter(Boolean) : []
-  if (!list.length) return wanted ?? "1K"
-  const text = String(wanted ?? "")
+  // NFKC 归一全角 ２Ｋ/１０８０Ｐ，否则 rank=-1 静默落 list[0] 给错档位（audit-133）
+  const text = String(wanted ?? "").normalize("NFKC").trim()
+  if (!list.length) return text || "1K"
   if (list.includes(text)) return text
   const rank = (value) => CLARITY_ORDER.indexOf(String(value).toUpperCase())
   const target = rank(text)
@@ -185,7 +188,8 @@ export function pickClarity(allowed, wanted) {
 /** 张数：夹到厂商允许的集合里（Qwen-Image 允许 1-4，自由灵感 1/2/4/8）。 */
 export function pickCount(allowed, wanted) {
   const list = (Array.isArray(allowed) ? allowed : []).map(Number).filter((n) => Number.isFinite(n) && n > 0)
-  const value = Math.max(1, Number(wanted) || 1)
+  // NFKC 归一全角数字 "２"→2，否则 Number=NaN 静默落 1 少给张数（audit-133）
+  const value = Math.max(1, Number(String(wanted ?? "").normalize("NFKC")) || 1)
   if (!list.length) return Math.min(4, value)
   if (list.includes(value)) return value
   return list.reduce((best, item) => {
@@ -201,7 +205,8 @@ export function pickCount(allowed, wanted) {
 /** 时长：夹到厂商允许的集合里，取不超过目标的最大值。 */
 export function pickDuration(allowed, wanted, fallback = 5) {
   const list = (Array.isArray(allowed) ? allowed : []).map(Number).filter((n) => Number.isFinite(n) && n > 0)
-  const value = Number(wanted) || fallback
+  // NFKC 归一全角数字 "１０"→10，否则 Number=NaN 静默落 fallback 给错时长（audit-133）
+  const value = Number(String(wanted ?? "").normalize("NFKC")) || fallback
   if (!list.length) return Math.max(1, Math.min(30, value))
   if (list.includes(value)) return value
   const lower = list.filter((item) => item <= value)

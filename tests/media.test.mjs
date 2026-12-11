@@ -9,6 +9,9 @@ test("parseSize 支持 x / * / X，非法值返回空对象", () => {
   assert.deepEqual(parseSize("768X1360"), { width: 768, height: 1360 })
   assert.deepEqual(parseSize("auto"), {})
   assert.deepEqual(parseSize(undefined), {})
+  // 全角数字/ｘ NFKC 归一后不再静默丢弃 size 提示（audit-133）
+  assert.deepEqual(parseSize("１０２４ｘ１０２４"), { width: 1024, height: 1024 })
+  assert.deepEqual(parseSize("１３７６×７６８"), { width: 1376, height: 768 })
 })
 
 test("ratioOf 把宽高还原成站点的比例名", () => {

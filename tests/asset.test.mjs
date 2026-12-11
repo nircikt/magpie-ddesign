@@ -172,6 +172,23 @@ test("pickRatio 归一 colon/slash/x 分隔符，竖屏不再静默反向成横�
   assert.equal(pickRatio([], ""), "1_1", "空串回退默认而非 list[0]")
 })
 
+test("全角分隔符/数字 NFKC 归一：竖屏/档位/张数/时长不再静默给错（audit-133）", () => {
+  const allowed = ["16_9", "9_16", "1_1"]
+  assert.equal(pickRatio(allowed, "9：16"), "9_16", "全角冒号竖屏")
+  assert.equal(pickRatio(allowed, "9／16"), "9_16", "全角斜杠")
+  assert.equal(pickRatio(allowed, "9ｘ16"), "9_16", "全角小写 x")
+  assert.equal(pickRatio(allowed, "9Ｘ16"), "9_16", "全角大写 X")
+  assert.equal(pickRatio(allowed, "９：１６"), "9_16", "全角数字+全角冒号")
+  assert.equal(pickClarity(["1K", "2K", "4K"], "２Ｋ"), "2K", "全角档位")
+  assert.equal(pickClarity(["480P", "720P", "1080P"], "１０８０Ｐ"), "1080P")
+  assert.equal(pickCount([1, 2, 4], "２"), 2, "全角张数")
+  assert.equal(pickDuration([5, 10], "１０"), 10, "全角时长")
+  // 半角与数字原样不受影响
+  assert.equal(pickRatio(allowed, "9:16"), "9_16")
+  assert.equal(pickCount([1, 2, 4], 2), 2)
+  assert.equal(pickDuration([5, 10], 10), 10)
+})
+
 test("pickClarity 在允许值里选最接近的档位", () => {
   assert.equal(pickClarity(["1K", "2K"], "4K"), "2K")
   assert.equal(pickClarity(["2K"], "1K"), "2K")

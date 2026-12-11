@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.0.17 — 2026-12-12
+
+第十五轮自检主会话逐项干净（全角输入角落除外，本轮补）；本轮（第十六轮）以 audit-133 独立交叉 + 主会话深审为主，抓到并修复**全角/兼容字符静默降级整类（P2）+ firstMedia 首帧去重假超限（P2）**，共 5 处修复面。每处均附探针实证、回归用例，并对 pickRatio 与 firstMedia 两处做**变异验证**（回退修复→对应测试变红→恢复→变绿，证明测试非空转）。
+
+- **修 P2-1（★最具体，全角竖屏反向）**：第十四轮 pickRatio 分隔符归一只覆盖半角 `:/xX×`，**全角仍静默反向**——`9：16`(U+FF1A)/`9／16`(U+FF0F)/`9ｘ16`/`9Ｘ16`/`９：１６`(全角数字，`Number("９")=NaN`) 解析成 NaN→`list[0]`，**竖屏出横屏 `16_9`**（audit-133 探针 + 主会话探针双证）。**修法**：分隔符归一前先 `normalize("NFKC")`，全角数字/冒号/斜杠/ｘ 一并折成 ASCII，再走既有 `replace([:/xX×]→_)`。探针：五形态全角竖屏 → `9_16`；半角 `9:16`/下划线 `9_16` 不受影响。
+- **修 P3-1（全角 size 丢弃）**：parseSize 的 `\d` 不认全角数字、字符类不认全角 `ｘ`，`１０２４ｘ１０２４` → `{}` → 生成链退回默认尺寸。**修法**：入参先 `normalize("NFKC")`。探针：全角 size → `{width:1024,height:1024}`；乘号/空格/星号原样仍对。
+- **修 P3（同类一致性）**：pickClarity/pickCount/pickDuration 同样先 NFKC，否则全角 `２Ｋ`/`２`/`１０` 经 `Number()=NaN` 静默落默认档/1 张/默认时长。探针：全角档位/张数/时长全部命中目标值。
+- **修 P3（handler 边界绕过）**：handleImage/handleVideo 在传给 pick 函数前用 `Number(body.n)`/`Number(body.duration)` 预转，**全角 `２`→NaN 绕过 pickCount/pickDuration 的 NFKC**，真实请求路径仍降级（n=２→1 张、duration=１０→5 秒）。**修法**：handler 边界对 `n`/`n 校验`/`duration` 也先 `String(...).normalize("NFKC")` 再 Number。新增 loader 端到端回归：`n:"２" ratio:"９：１６"` → 上游 body `picNum=2, ratio="9_16"`。
+- **修 P2-2（firstMedia 去重假超限，audit-133 独抓）**：`refSourcesOf` 返回 trim 后 URL，但 `firstMedia` 只用 `trim()` 判非空、**返回未 trim 原串**；handleVideo 用严格相等 `images.filter(i => i !== firstSource)` 去重首帧与参考图，带空格的合法单首帧去重键不等 → **refImageMax=0 的 I2V 模型把单张首帧算成 1 张额外参考 → 假 400 TOO_MANY_REFERENCES**（audit-133 探针：`" https://... "`、imageRest.len=1、THROW）。**修法**：firstMedia 裸串与对象 url 分支均返回 trim 后值。新增 loader 回归：HappyWan(I2V) 带空格单首帧 → 非 400、进 assetCreate 上传链路。
+- **变异验证**：①去掉 pickRatio NFKC → asset NFKC 用例 RED（fail 1）；②去掉 firstMedia trim → loader P2-2 用例 RED（fail 1）；恢复后均 GREEN。audit-133 另对 errorResponse vendorPriority / refSourcesOf filter 回退做内存变异，error-map:85–91、loader-behavior:663–666 均精确 RED，确认第十四轮 3 处修复的回归测试非空转。
+- **未计 bug（诚实记录）**：畸形输入容错（`16:9:4→16_9`、`0_0→list[0]`、`-9:16→9_16`）非缺陷；全角斜杠 provider 前缀 `ddesign／...`、异体中点 `‧/•` 后缀暂无宿主实际发送证据，属扩展兼容候选，本轮不改；`· 免费２次`（异体字全角数字）modelKnown=true 已正确。
+- **回归**：`node --test` **152 通过 / 0 失败**（新增 3 个 test() 块：asset 全角 NFKC 归一、loader 全角 n/ratio 端到端、loader firstMedia 带空格首帧去重；parseSize 全角断言并入既有用例。149→152）；`node scripts/check.mjs` **70 / 0**。README 用例数 149→**152**。
+
 ## 1.0.16 — 2026-12-11
 
 第十四轮全面自检（主会话逐行审计 index/points/media + 13 轮修复角落探针 + audit-129 独立子代理交叉核验）。共修 8 处：主会话先抓 3 处（源码残留 P3、回归测试缺口 P3、文档虚报 P2），audit-129 交叉再抓 5 处 P3（最具体为 pickRatio 竖屏静默反向），均附探针实证与回归用例。另评估否决 audit-129 P3-3（与既定设计冲突，见下）。

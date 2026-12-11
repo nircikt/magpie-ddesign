@@ -514,6 +514,55 @@ test("{url} 对象参考图：I2V 单张首帧不误判超限，V2V 对象参考
   }
 })
 
+test("全角 n/ratio 经 handler NFKC 归一：picNum=2、ratio=9_16 不再静默降级（audit-133）", async () => {
+  const plugin = await DDesignPlugin()
+  let created = null
+  const stub = stubUpstream((url, init) => {
+    if (url.includes("/aigc/records/integrateGenerate")) {
+      created = JSON.parse(init.body)
+      return jsonResponse(200, { success: true, data: { publicId: "p1" } })
+    }
+    if (url.includes("/aigc/records/detail")) {
+      return jsonResponse(200, { success: true, data: { state: "FINISHED", worksItems: [{ fileId: "f1" }] } })
+    }
+    if (url.includes("/aigc/model/listIntegrateModel")) {
+      return jsonResponse(200, { success: true, data: [] })
+    }
+    return jsonResponse(200, { success: false, message: "probe-stop" })
+  })
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/images/generations", {
+      model: "ddesign/Qwen-Image 2.0 (I2I)",
+      prompt: "猫",
+      n: "２",
+      ratio: "９：１６",
+    })
+    assert.equal(response.status, 200)
+    assert.equal(created.picNum, 2, "全角 n=２ 应归一成 2 张，而非 Number(２)=NaN→1")
+    assert.equal(created.ratio, "9_16", "全角竖屏 ９：１６ 应归一成 9_16，而非反向 16_9")
+  } finally {
+    stub.restore()
+  }
+})
+
+test("带空格首帧去重：refImageMax=0 的 I2V 模型不把合法首帧算成额外参考而假 400（audit-133 P2-2）", async () => {
+  const plugin = await DDesignPlugin()
+  const stub = stubMediaUpload()
+  try {
+    const response = await askMedia(await plugin.auth.loader(getAuth), "/videos/generations", {
+      model: "ddesign/HappyWan (I2V) · 免费2次",
+      prompt: "猫",
+      image: ["  https://cdn.example/first.png  "],
+    })
+    const body = response.status >= 400 ? await response.json().catch(() => ({})) : {}
+    assert.notEqual(body?.error?.code, "TOO_MANY_REFERENCES", "去重键须一致：带空格首帧不能被算成额外参考")
+    assert.notEqual(response.status, 400, `单张首帧应进上传链路，实得 ${response.status}`)
+    assert.ok(stub.calls.some((call) => call.url.includes("assetCreate")), "首帧应进入上传链路")
+  } finally {
+    stub.restore()
+  }
+})
+
 test("用量缓存按全 cookie 指纹：尾 32 字符相同的两个账号不串余额", async () => {
   const plugin = await DDesignPlugin()
   const stub = stubUpstream((url, init) => {
