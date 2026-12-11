@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.0.13 — 2026-12-11
+
+第十一轮全面自检（独立子代理 audit-121 活代码审计 + 主会话复核 + stdin 探针复现）。**audit-121 三方对照证实 1.0.12 无新净回归**（连续十轮「上轮修复自身回归」链条已断）；本轮收 3 处 P3 硬化 + 1 处一致性。
+
+- **修 P3：n>1 时缺 choice.index 的续片恒落 choice 0**。`Number(choice.index ?? 0)` 把别的 choice 的续片变成 choice 0 的孤儿坏调用、原调用 args 永远不完整（探针：choice 0 多一条 `"|2}"` 孤儿、choice 1 停在 `{"q":`）。现在缺 index 跟随最近一个显式 choice.index：修后单 choice、续片正确并入 `{"q":2}`；单 choice 流缺 index 仍落 0。缺 index 归属本无信号，属取舍翻转（恒 0 → 跟随最近显式），已留档。
+- **修 P3：合法 index 分支不查 byId → 同 id 重复槽/拆调用**（audit-121 P3-1）。takeover 后旧调用迟到带 id 帧被开第三槽（id 重复）、同 id 异 index 矛盾帧拆 2 条、混合/稀疏洞形态 b 拆 2。现在**任意分支同 id 优先并入该槽**（不写 map，保持 takeover 的 no-id 路由）：四角落全收成单条正确调用（`a:A1A2|b:B1`、`a:A1A2`、`b:B1B2B3`、`a:A3A1A2`），SEQ/良流双调用/id 重复续片/全量重发四路对照不变。
+- **修 P3：纯空白 index 被 Number 转成 0 落槽 0**（audit-121 P3-4）。`"  "` 现视为缺失走兜底，带 id 新调用正确开新槽。
+- **一致性**：README 用例数 141→**142**（新增缺 choice.index 路由用例；其余断言并入既有用例）。
+- **核验干净（audit-121 逐文件深审）**：browser-login 全文（/json 5s guard、WS open fail close、畸形帧防崩、spawn error、profile 4 轮重试、cookie 过滤）；models 全文（静态表/目录合并、免费标记、apiIdOf 双试、变体约束，文本 12/图片 7/视频 34 与 README 一致）；hooks/manifest/context/index 契约形状与导出面；specOf/JPEG/m4v/ossPut guard/sseFromPayload n>1/WS fail close 存活抽查全过。
+- **留档（固有歧义）**：takeover 后旧调用迟到 no-id 续片归新槽（同 index 无 id 无信号）；缺 choice.index 归属取舍；布尔/hex/科学计数 index  coercion（≤1024 钳制仍生效）。
+- **回归**：`node --test` **142 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.12 — 2026-12-11
 
 第十轮全面自检（独立子代理 audit-119 活代码审计 + 主会话复核 + stdin 探针复现）。命中 1 处 P2（1.0.11 修复自身引入）+ 3 处 P3，全部先复现再修；JPEG/m4v 两处 1.0.11 改动经独立电池核验无回归。

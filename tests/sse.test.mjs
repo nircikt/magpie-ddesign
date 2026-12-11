@@ -89,6 +89,23 @@ test("aggregateChat n>1：按 choice.index 分桶，其余分支不静默丢（a
   assert.equal(out.choices[1].finish_reason, "stop")
 })
 
+test("aggregateChat 缺 choice.index 的续片跟随最近显式 index，n>1 不落孤儿坏调用（第十一轮）", () => {
+  const out = aggregateChat([
+    { choices: [{ index: 1, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "f1", arguments: '{"q":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: "2}" } }] } }] },
+  ])
+  assert.equal(out.choices.length, 1, "不得在 choice 0 造孤儿")
+  assert.equal(out.choices[0].index, 1)
+  assert.equal(out.choices[0].message.tool_calls[0].function.arguments, '{"q":2}')
+  // 单 choice 流缺 index 仍落 0（常见形态不变）
+  const single = aggregateChat([
+    { choices: [{ delta: { content: "你" } }] },
+    { choices: [{ delta: { content: "好" } }] },
+  ])
+  assert.equal(single.choices.length, 1)
+  assert.equal(single.choices[0].message.content, "你好")
+})
+
 test("aggregateChat 工具名：上游每帧重复全量 name 不拼成双份（audit-109 P3-13）", () => {
   const out = aggregateChat([
     { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "get_weather", arguments: '{"ci' } }] } }] },
@@ -203,4 +220,46 @@ test("aggregateChat 工具调用 index 缺失/非数字：续片并入最后槽�
   assert.equal(tc.length, 2)
   assert.equal(tc[0].function.arguments, '{"a":1}')
   assert.equal(tc[1].function.arguments, '{"b":2}')
+  // 同 id 已在他槽 = 续片并入（合法分支也查 byId）：takeover 后旧调用迟到带 id 帧归旧槽（audit-121 P3-1）
+  const lateId = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "fa", arguments: "A1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "fb", arguments: "B1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { arguments: "A2" } }] } }] },
+  ])
+  const li = lateId.choices[0].message.tool_calls
+  assert.equal(li.length, 2, "迟到同 id 帧不得开第三槽")
+  assert.equal(li[0].function.arguments, "A1A2")
+  assert.equal(li[1].function.arguments, "B1")
+  // 同 id 异 index 矛盾帧归并单条
+  const diffIdx = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f", arguments: "A1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "a", function: { arguments: "A2" } }] } }] },
+  ])
+  assert.equal(diffIdx.choices[0].message.tool_calls.length, 1)
+  assert.equal(diffIdx.choices[0].message.tool_calls[0].function.arguments, "A1A2")
+  // 混合拆分：index0 a → 无index b → index0 b → 无index b，b 必须单条
+  const mixed = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "fa", arguments: "A1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "b", function: { name: "fb", arguments: "B1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { arguments: "B2" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "b", function: { arguments: "B3" } }] } }] },
+  ])
+  const mx = mixed.choices[0].message.tool_calls
+  assert.equal(mx.length, 2)
+  assert.equal(mx.find((c) => c.id === "b").function.arguments, "B1B2B3")
+  // 稀疏洞拆分：index3 a → 无index a → index0 a，单条
+  const sparse = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 3, id: "a", function: { name: "f", arguments: "A3" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "a", function: { arguments: "A1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { arguments: "A2" } }] } }] },
+  ])
+  const sp = sparse.choices[0].message.tool_calls
+  assert.equal(sp.length, 1)
+  assert.equal(sp[0].function.arguments, "A3A1A2")
+  // 纯空白 index 视为缺失，不得被 Number 转成 0 落槽 0（audit-121 P3-4）
+  const ws = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: "  ", id: "b", function: { name: "f2", arguments: "{}" } }] } }] },
+  ])
+  assert.equal(ws.choices[0].message.tool_calls.length, 2)
 })

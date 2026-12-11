@@ -54,6 +54,9 @@ export function aggregateChat(chunks, { model } = {}) {
   const byIndex = new Map()
   // 上游 index → 实际槽位：复用槽的新调用（takeover）之后，同 index 的续片要路由到新槽
   const slotMaps = new WeakMap()
+  // 缺 choice.index 的续片跟随最近一个显式 index：n>1 时恒落 0 会把别的 choice 的续片
+  // 变成 choice 0 的孤儿坏调用、原调用 args 永远不完整（第十一轮自检）
+  let lastChoice = 0
   const choiceAt = (index) => {
     if (!byIndex.has(index)) byIndex.set(index, { index, message: { role: "assistant", content: "" }, finish_reason: null })
     return byIndex.get(index)
@@ -67,8 +70,11 @@ export function aggregateChat(chunks, { model } = {}) {
     const list = Array.isArray(chunk.choices) ? chunk.choices : []
     for (const choice of list) {
       if (!choice || typeof choice !== "object") continue
-      const rawIndex = Number(choice.index ?? 0)
-      const target = choiceAt(Number.isFinite(rawIndex) ? rawIndex : 0)
+      const hasIndex = choice.index != null && choice.index !== ""
+      const rawIndex = hasIndex ? Number(choice.index) : lastChoice
+      const ci = Number.isFinite(rawIndex) ? rawIndex : lastChoice
+      if (hasIndex && Number.isFinite(rawIndex)) lastChoice = rawIndex
+      const target = choiceAt(ci)
       const delta = choice.delta ?? choice.message ?? {}
       const message = target.message
       if (delta.role) message.role = String(delta.role)
@@ -78,15 +84,19 @@ export function aggregateChat(chunks, { model } = {}) {
       if (Array.isArray(delta.tool_calls)) {
         message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
         for (const call of delta.tool_calls) {
-          // 槽位解析（audit-115/117/119 三轮 corners 收口）：
+          // 槽位解析（audit-115/117/119/121 四轮 corners 收口）：
+          // ⓪ 同 id 已在他槽 = 续片并入该槽（任意分支优先）：takeover 后旧调用迟到带 id 帧、
+          //    同 id 异 index 矛盾帧都归并，不写 map（保持 takeover 的 no-id 路由）（audit-121 P3-1）；
           // ① 合法 index = 非负整数且 ≤1024：2^32-1 是数组属性会被压实静默丢，1e8 会让 filter 遍历亿级槽挂死；
           // ② 同 index 带不同新 id = 复用槽的新调用（takeover），开新槽并记住映射，后续同 index 续片路由到新槽；
-          // ③ index 缺失/非法：同 id（任意槽）= 续片并入该槽——上游可能每个续片都重复 id，
-          //    「带 id 就开新槽」会把一条调用拆成 N 条坏调用（audit-119 P2-1，1.0.11 自身回归）；
-          //    异 id = 新调用开槽；无 id = 并入最后槽。null/"" 被 Number 转成 0 的坑一并堵掉。
-          const rawIndex = call?.index == null || call?.index === "" ? NaN : Number(call.index)
+          // ③ index 缺失/非法（null/空白串/负数/非整数）：异 id = 新调用开槽；无 id = 并入最后槽。
+          //    null/""/"  " 被 Number 转成 0 的坑一并堵掉。
+          const rawIndex = call?.index == null || (typeof call.index === "string" && call.index.trim() === "") ? NaN : Number(call.index)
           let index
-          if (Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex <= 1024) {
+          const byId = call?.id ? message.tool_calls.findIndex((c) => c?.id === String(call.id)) : -1
+          if (byId >= 0) {
+            index = byId
+          } else if (Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex <= 1024) {
             let map = slotMaps.get(message)
             if (!map) { map = new Map(); slotMaps.set(message, map) }
             const mapped = map.get(rawIndex)
@@ -95,8 +105,7 @@ export function aggregateChat(chunks, { model } = {}) {
             else index = mapped !== undefined ? mapped : rawIndex
             map.set(rawIndex, index)
           } else {
-            const byId = call?.id ? message.tool_calls.findIndex((c) => c?.id === String(call.id)) : -1
-            index = byId >= 0 ? byId : (call?.id ? message.tool_calls.length : Math.max(0, message.tool_calls.length - 1))
+            index = call?.id ? message.tool_calls.length : Math.max(0, message.tool_calls.length - 1)
           }
           const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
           if (call?.id) slot.id = String(call.id)
