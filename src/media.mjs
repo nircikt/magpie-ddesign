@@ -229,7 +229,9 @@ export function estimateSize(clarity, ratio) {
  * 所以必须 id 优先、name 其次、前缀兜底——顺序反了会让 7 条免费 I2V 全落到 V2V 规格。
  */
 export function specOf(apiId, modelName) {
-  const wanted = String(modelName ?? "").replace(/^[^/]*\//, "").split("::")[0]
+  // 与 modelKnown/apiIdOf 同款剥「· 免费N次」（含全角数字）：不剥的话全角/多位数后缀名
+  // 精确与前缀匹配全落空，双变体 apiId 兜底首条=V2V，7 条免费 I2V 被误判（audit-115 P2-1）
+  const wanted = String(modelName ?? "").replace(/^[^/]*\//, "").split("::")[0].replace(/\s*·\s*免费[0-9０-９]+次\s*$/, "")
   if (wanted) {
     const byId = MEDIA_MODELS.find((item) => item.id === wanted)
     if (byId) return byId

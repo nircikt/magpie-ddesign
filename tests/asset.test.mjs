@@ -176,7 +176,8 @@ test("JPEG/PNG 尾部填充不误拒，截断仍拒（第七轮 + audit-111 P3-2
     return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)])
   }
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", Buffer.alloc(13, 3)), chunk("IDAT", Buffer.alloc(40, 4)), chunk("IEND", Buffer.alloc(0))])
-  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(80, 1), Buffer.from([0xff, 0xd9])])
+  const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00])
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), sos, Buffer.alloc(80, 1), Buffer.from([0xff, 0xd9])])
   const via = (mime, buf) => bytesOf(`data:${mime};base64,${buf.toString("base64")}`)
   assert.ok((await via("image/jpeg", jpeg)).bytes.length > 0)
   assert.ok((await via("image/jpeg", Buffer.concat([jpeg, Buffer.alloc(32, 0)]))).bytes.length > 0, "相机文件常见的尾部填充不应被当截断")
@@ -190,10 +191,16 @@ test("JPEG/PNG 尾部填充不误拒，截断仍拒（第七轮 + audit-111 P3-2
   const thumb = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(10, 5), Buffer.from([0xff, 0xd9])])
   const app1Len = Buffer.alloc(2)
   app1Len.writeUInt16BE(thumb.length + 2)
-  const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00])
   const truncatedMain = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from([0xff, 0xe1]), app1Len, thumb, sos, Buffer.alloc(50, 6)])
   await assert.rejects(via("image/jpeg", truncatedMain), /不完整或损坏/, "缩略图 EOI 不算主图完整")
   assert.ok((await via("image/jpeg", Buffer.concat([truncatedMain, Buffer.from([0xff, 0xd9])]))).bytes.length > 0)
+  // 缩略图自带 SOS+EOI：主图在主 SOS 前截断，lastIndexOf 会拿缩略图 SOS 冒充（第八轮）
+  const thumbWithSos = Buffer.concat([Buffer.from([0xff, 0xd8]), sos, Buffer.alloc(20, 5), Buffer.from([0xff, 0xd9])])
+  const app1SosLen = Buffer.alloc(2)
+  app1SosLen.writeUInt16BE(thumbWithSos.length + 2)
+  const preSosTruncated = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from([0xff, 0xe1]), app1SosLen, thumbWithSos])
+  await assert.rejects(via("image/jpeg", preSosTruncated), /不完整或损坏/, "缩略图 SOS 不算主图扫描起点")
+  assert.ok((await via("image/jpeg", Buffer.concat([preSosTruncated, sos, Buffer.alloc(40, 7), Buffer.from([0xff, 0xd9])]))).bytes.length > 0, "补全主图后放行")
 })
 
 test("sniffExt 认得 AVIF：不当 mp4 上传，走明确拒（audit-111 P3-4）", () => {

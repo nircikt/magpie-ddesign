@@ -76,7 +76,9 @@ export function aggregateChat(chunks, { model } = {}) {
       if (Array.isArray(delta.tool_calls)) {
         message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
         for (const call of delta.tool_calls) {
-          const index = Number(call?.index ?? message.tool_calls.length)
+          // index 缺失/非数字时并入最后一个已有槽：续片落新槽会把单个调用拆成两条坏调用（audit-115 P3-2）
+          const rawIndex = Number(call?.index)
+          const index = Number.isFinite(rawIndex) ? rawIndex : Math.max(0, message.tool_calls.length - 1)
           const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
           if (call?.id) slot.id = String(call.id)
           if (call?.type) slot.type = String(call.type)

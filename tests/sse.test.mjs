@@ -113,3 +113,18 @@ test("aggregateChat 工具名：前缀真分片不被静默丢弃（audit-111 P2
   ])
   assert.equal(grown.choices[0].message.tool_calls[0].function.name, "do_it")
 })
+
+test("aggregateChat 工具调用 index 缺失/非数字：续片并入最后槽，不拆成两条坏调用（audit-115 P3-2）", () => {
+  const out = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "do_it", arguments: '{"a"' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: ":1}" } }] } }] },
+  ])
+  const calls = out.choices[0].message.tool_calls
+  assert.equal(calls.length, 1, "缺 index 的续片不能落新槽")
+  assert.equal(calls[0].function.arguments, '{"a":1}')
+  const bad = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "f", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: "abc", function: { arguments: "" } }] } }] },
+  ])
+  assert.equal(bad.choices[0].message.tool_calls.length, 1, "非数字 index 并入最后槽而非被静默丢弃")
+})

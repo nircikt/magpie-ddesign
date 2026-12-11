@@ -1,6 +1,6 @@
 {
   "name": "magpie-ddesign",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "magpie plugin for 堆友 D.DESIGN：浏览器登录、模型接入、图片与视频生成、每日签到与活动任务。",
   "type": "module",
   "main": "./index.mjs",

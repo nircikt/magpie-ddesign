@@ -196,11 +196,24 @@ function assertNotTruncated(bytes) {
     }
     if (!found) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
   } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    // EOI 必须出现在最后一个 SOS（扫描起点）之后：EXIF 缩略图的 EOI 在 APP1 里不算主图完整，
-    // 熵编码数据里 FF 必被字节填充，FFD9 只可能是真标记
-    const sos = bytes.lastIndexOf(Buffer.from([0xff, 0xda]))
-    const eoi = bytes.lastIndexOf(Buffer.from([0xff, 0xd9]))
-    if (eoi < 0 || (sos >= 0 && eoi < sos)) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
+    // 走主标记链并跳过 APPn/COM 段载荷：EXIF 缩略图自带 SOS/EOI，lastIndexOf 会把缩略图标记
+    // 当主图的——主图在主 SOS 前截断时假阴放行（第八轮自检复现）。
+    // SOS 之后是熵编码数据，FF 必被字节填充，FFD9 只可能是真 EOI；MP4 trailer 在 EOI 之后不影响。
+    let off = 2
+    let eoi = -1
+    let sos = -1
+    while (off + 2 <= bytes.length) {
+      if (bytes[off] !== 0xff) break
+      const marker = bytes[off + 1]
+      if (marker === 0xd9) { eoi = off; break }
+      if (marker === 0xda) { sos = off; break }
+      // 无长度字段的独立标记：填充 FF、TEM、RSTn
+      if (marker === 0x00 || marker === 0xff || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue }
+      if (off + 4 > bytes.length) break
+      off += 2 + bytes.readUInt16BE(off + 2)
+    }
+    if (eoi < 0 && sos >= 0) eoi = bytes.indexOf(Buffer.from([0xff, 0xd9]), sos)
+    if (eoi < 0) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
   }
   return bytes
 }

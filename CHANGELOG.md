@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.0.10 — 2026-12-11
+
+第八轮全面自检（独立子代理 audit-115 活代码审计 + 主会话复核 + stdin 探针复现）。重点抓第七轮修复自身引入的回归：命中 2 处 P2 + 1 处 P3，全部先复现再修。
+
+- **修 P2 回归（1.0.9 引入）：specOf 不剥免费后缀，全角/多位数后缀把免费 I2V 误判成 V2V**。1.0.9 给 modelKnown/apiIdOf 放宽了全角数字，但 specOf 没同步剥后缀：全角名精确/前缀匹配全落空，双变体 apiId 兜底首条=V2V。探针：`HappyWan (I2V) · 免费２次` 修前 group V2V / firstFrame false / refImageMax 10（首帧被降级成参考图、按 V2V 下单错误产物+扣费），修后 I2V / firstFrame true / refImageMax 0。影响 7 个双变体免费 I2V；修后 15 组×2 共 30 条全角后缀变体 **0 误判**。多位数「免费12次」、双空格「·  免费2次」同根因一并覆盖。
+- **修 P2 回归（1.0.9 引入）：JPEG 缩略图 SOS 假阴放行重度截断**。1.0.9 的 lastIndexOf(SOS/EOI) 判定被 EXIF 缩略图骗过：缩略图自带 SOS+EOI 时，主图在主 SOS 前截断仍 ACCEPTED（1.0.8 尾检查能拒）。现在走主标记链、按段长跳过 APPn/COM 载荷找主 SOS，再要求其后存在真 EOI。三方对照（audit-115 独立电池）：截断 pre-SOS 修前 PASS 修后 THROW；完整/尾填充/progressive 双 SOS/填充字节/5KB trailer 全放行，无新假阳。
+- **修 P3：tool_calls index 缺失/非数字时续片落新槽**。单调用被拆成两条坏调用、NaN 槽被静默丢。现在并入最后一个已有槽（上游恒带数字 index，仅畸形流受益）。
+- **留档（固有歧义/既有取舍，不修）**：工具名旧片重发（"do_it"+"do_"）与前缀真分片（"ab"+"a"）形态相同无信号可区分——有序 SSE 下保留拼接是合理赌注，上游实测形态是每帧全量重发（相等 no-op 已覆盖）；AVIF 字节谎报 .png 文件名属既有 trust-the-name 取舍（sniff 路径已明确拒）。
+- **核验干净（audit-115 逐文件）**：ossPut 连接期 guard 在 ECONNREFUSED/TLS 拒/挂死三路径均即时退出、0 个 Timeout 句柄残留；WS CONNECTING 态 close 真断开服务端 TCP、0 句柄残留；PNG chunk 链不被数据内假 IEND 骗、零长 chunk 不死循环；sseFromPayload n>1/缺 index/null finish_reason 兜底正确。
+- **回归**：`node --test` 从 139 个用例增至 **141 个，141 通过 / 0 失败**（新增：specOf 全角/多位数/双空格后缀矩阵、tool_calls index 角落；JPEG 缩略图 SOS 用例并入既有结构矩阵）；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.9 — 2026-12-11
 
 第七轮全面自检（独立子代理 audit-111 活代码审计 + 主会话复核 + stdin/本地 TLS 探针复现）。重点抓第六轮修复自身引入的回归：命中 2 处 P2 回归 + 7 处 P3，全部先复现再修。

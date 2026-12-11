@@ -35,6 +35,21 @@ test("specOf 用展示名区分同 apiId 的 I2V / V2V 变体", () => {
   assert.equal(specOf(v2v.apiId, v2v.name).videoGenerateType, "V2V")
 })
 
+test("specOf 剥免费后缀与 modelKnown/apiIdOf 对齐：全角/多位数/双空格不误判 V2V（audit-115 P2-1/P3-4）", () => {
+  const i2v = MEDIA_MODELS.find((item) => item.name === "Wan2.6 (I2V) · 免费2次")
+  assert.ok(i2v)
+  for (const variant of [
+    "Wan2.6 (I2V) · 免费２次",
+    "Wan2.6 (I2V) · 免费12次",
+    "Wan2.6 (I2V) ·  免费2次",
+    "ddesign/Wan2.6 (I2V) · 免费２次",
+    "Wan2.6 (I2V) · 免费2次 ",
+  ]) {
+    assert.equal(specOf(i2v.apiId, variant).videoGenerateType, "I2V", variant)
+  }
+  assert.equal(specOf(i2v.apiId, "Wan2.6 (V2V) · 免费２次").videoGenerateType, "V2V")
+})
+
 test("estimateSize 按清晰度与比例推尺寸", () => {
   assert.deepEqual(estimateSize("2K", "1_1"), { width: 2048, height: 2048 })
   assert.deepEqual(estimateSize("2K", "16_9"), { width: 2048, height: 1152 })
