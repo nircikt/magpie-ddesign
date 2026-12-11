@@ -70,10 +70,12 @@ export function aggregateChat(chunks, { model } = {}) {
     const list = Array.isArray(chunk.choices) ? chunk.choices : []
     for (const choice of list) {
       if (!choice || typeof choice !== "object") continue
-      const hasIndex = choice.index != null && choice.index !== ""
+      // choice 层与 tool 层对齐：空白串视为缺失、index 只认非负整数（病态负数/小数不再开桶居首）
+      const hasIndex = choice.index != null && String(choice.index).trim() !== ""
       const rawIndex = hasIndex ? Number(choice.index) : lastChoice
-      const ci = Number.isFinite(rawIndex) ? rawIndex : lastChoice
-      if (hasIndex && Number.isFinite(rawIndex)) lastChoice = rawIndex
+      const validChoice = Number.isInteger(rawIndex) && rawIndex >= 0
+      const ci = validChoice ? rawIndex : lastChoice
+      if (hasIndex && validChoice) lastChoice = rawIndex
       const target = choiceAt(ci)
       const delta = choice.delta ?? choice.message ?? {}
       const message = target.message
@@ -96,6 +98,15 @@ export function aggregateChat(chunks, { model } = {}) {
           const byId = call?.id ? message.tool_calls.findIndex((c) => c?.id === String(call.id)) : -1
           if (byId >= 0) {
             index = byId
+            // 合法 index 的同 id 归并也要写 map：否则该 index 后续的无 id 续片查不到映射，
+            // 落成新空槽孤儿（同 id 异 index 归并后尤为明显，第十二轮自检）。
+            // 但**仅在该 index 尚无映射时写**：takeover 已把 map[0] 指向新槽，迟到旧 id 帧
+            // 若无条件覆盖回旧槽，会把新调用后续的无 id 续片灌进旧槽（audit-123 P2-1）。
+            if (Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex <= 1024) {
+              let map = slotMaps.get(message)
+              if (!map) { map = new Map(); slotMaps.set(message, map) }
+              if (map.get(rawIndex) === undefined) map.set(rawIndex, byId)
+            }
           } else if (Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex <= 1024) {
             let map = slotMaps.get(message)
             if (!map) { map = new Map(); slotMaps.set(message, map) }

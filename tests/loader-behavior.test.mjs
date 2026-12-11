@@ -647,6 +647,20 @@ test("refSourcesOf 跨字段去重：同一张图双写 image+image_url 只算�
   const bytes = Buffer.from([1, 2, 3, 4])
   const bufRefs = refSourcesOf({ image: bytes, image_url: Buffer.from([1, 2, 3, 4]), images: Buffer.from([9, 9]) })
   assert.equal(bufRefs.images.length, 2, "同字节二进制双写去重，不同字节保留（第七轮）")
+  // 数组内 ""/null 垃圾元素与 uploadAssets 同口径过滤，不触发假 TOO_MANY_REFERENCES（audit-123 P3-3）
+  const junk = refSourcesOf({ images: ["https://cdn.example.com/a.png", "", null], image: "https://cdn.example.com/a.png" })
+  assert.deepEqual(junk.images, ["https://cdn.example.com/a.png"], "垃圾元素不得计数")
+  const junkVideo = refSourcesOf({ reference_videos: ["https://cdn.example.com/v.mp4", "", null] })
+  assert.deepEqual(junkVideo.videos, ["https://cdn.example.com/v.mp4"])
+})
+
+test("parseMediaRequest：FormData 实例不覆盖 content-type，缺 boundary 不再静默吞成 {}（audit-123 P3-6）", async () => {
+  const form = new FormData()
+  form.append("prompt", "画一只猫")
+  form.append("model", "ddesign/标准图片模型")
+  const parsed = await parseMediaRequest({ body: form, headers: { "content-type": "multipart/form-data" } })
+  assert.equal(parsed.body.prompt, "画一只猫", "FormData 实例必须解析出字段，不得静默 {}")
+  assert.equal(parsed.body.model, "ddesign/标准图片模型")
 })
 
 test("parseMediaRequest：urlencoded 字符串体不再静默丢成 {}（audit-109 P3-1）", async () => {

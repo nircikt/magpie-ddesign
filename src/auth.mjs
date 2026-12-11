@@ -187,7 +187,7 @@ function mediaResult(works, extra = {}) {
  *  若参考列表里还是原始对象，filter 去重会比不相等，首帧图被重复当成额外参考。 */
 export function refSourcesOf(body) {
   const normalize = (value) => (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value) && typeof value.url === "string" ? value.url : value)
-  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize)
+  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize).filter((item) => item != null && item !== "")
   // 跨字段去重保序：OpenAI 风格客户端常把同一张图同时放 image 与 image_url，
   // 不去重的话上限 1 的模型假 400，上限内也重复上传两份素材（audit-109 P2-3）
   const dedupe = (list) => {
@@ -264,7 +264,10 @@ export async function parseMediaRequest(init) {
     try { return { body: JSON.parse(new TextDecoder().decode(raw)), files: [] } } catch {}
   }
   try {
-    const form = await new Response(raw, { headers: { "content-type": headerType || "multipart/form-data" } }).formData()
+    // raw 已是 FormData 实例时不覆盖 content-type：让 Response 自生成 boundary，
+    // 否则强制头与重序列化 boundary 不符 → undici 抛 → 静默吞成 {}（audit-123 P3-6）
+    const isFormData = typeof FormData !== "undefined" && raw instanceof FormData
+    const form = await new Response(raw, { headers: isFormData ? {} : { "content-type": headerType || "multipart/form-data" } }).formData()
     const pickStrings = (...names) => names.flatMap((name) => form.getAll(name)).filter((value) => typeof value === "string" && value)
     const strOf = (name) => {
       const value = form.get(name)

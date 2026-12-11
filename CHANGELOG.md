@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.0.14 — 2026-12-11
+
+第十二轮全面自检（独立子代理 audit-123 活代码审计 + 主会话复核 + stdin 探针复现）。**audit-123 证实 committed 1.0.13 无第十一轮修复引入的 P2 回归**（链条仍断）；但抓到主会话**在途 X1 修复自身的 P2 回归**并当场修正，另收 4 处 P3。
+
+- **修 P2（在途修复自身回归，audit-123 P2-1）**：第十一轮 byId-first 命中后**无条件** `map.set(rawIndex, byId)` 会砸断 takeover——takeover（index0 A→B，map[0]=1）后旧调用迟到带 id 帧把 map[0] 覆盖回 0，新调用 B 的后续无 id 续片被灌进旧槽 A（探针：B 的 `!` 进了 A、B args 截断）。改为**仅在该 index 尚无映射时写**（`if (map.get(rawIndex) === undefined)`）：S1 takeover+迟到旧 id+续片 → `a:{"k":2} | b:{"x":1}!`（B 完整）、S2 孤儿 → 单条 `A1A2A3`、S3 异 index 污染 → `a:AZY | b:{}`（B 不受污染），三路全对。补「takeover→迟到旧 id→无 id 续片」回归用例。
+- **修 P3：参考数组内 ""/null 垃圾元素被计数 → 假 TOO_MANY_REFERENCES 400**（audit-123 P3-3）。refSourcesOf 的 pick 只 map(normalize) 不过滤数组内部垃圾，与 uploadAssets（会过滤）口径不一致：`images:["http://a",""]` 在 uploadMax=1 模型上 refCount=2>1 假 400（不扣费但误拒）。现在 pick 阶段即过滤 `item==null||item===""`，与上传层对齐。
+- **修 P3：choice.index 空白串/负数/小数未享 tool 层守卫**（audit-123 P3-4/P3-5）。choice 层 hasIndex 补 `String(choice.index).trim()!==""`、index 只认非负整数（负数/小数回落最近显式，不再开桶居首），与 tool 层对齐。
+- **修 P3：parseMediaRequest 收 FormData 实例且头缺 boundary 时静默吞成 {}**（audit-123 P3-6）。raw 为 FormData 实例时不覆盖 content-type，让 Response 自生成 boundary（真实宿主传已序列化字节+正确 boundary，本就不触发；防御路径加固）。
+- **一致性**：README 用例数 142→**144**（新增 choice.index 守卫、FormData 解析两用例；S1/S2/S3 与垃圾过滤断言并入既有用例）。
+- **核验干净（audit-123 逐文件深审业务路径）**：http（POST 不重试/GET 重试一次/预取消在途取消 ABORTED/200 信封 401/QUOTA 429 不重试/裸 429 不误判欠费/空闲超时/statusOfCode）；points（claimDaily already 零 POST/not_granted finished/claimAll 中途 401 上抛/QUOTA 非致命续领/gmtExpiredlid 三级兜底）；media（waitForTask 睡中取消秒退/超时 504/normalizeTask 双字段/pick 纠偏/先校验后上传/I2V 首帧分流管线 M12a-d）；auth（parseMediaRequest 三态/refSourcesOf 去重/filesToSources 嗅探/错误帧前置/usageHook 到期负差/checkinHook/双 invalidateUsage/loader 分层）；asset（OSS V1 签名/sniffExt/extOf/assertMediaName/bytesOf/截断/ossUrl）；credential/fetch-impl/context/manifest/hooks/models/browser-login/index 全文干净。404 无 kept 为既定设计非 bug。
+- **回归**：`node --test` **144 通过 / 0 失败**；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.13 — 2026-12-11
 
 第十一轮全面自检（独立子代理 audit-121 活代码审计 + 主会话复核 + stdin 探针复现）。**audit-121 三方对照证实 1.0.12 无新净回归**（连续十轮「上轮修复自身回归」链条已断）；本轮收 3 处 P3 硬化 + 1 处一致性。

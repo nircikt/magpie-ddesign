@@ -262,4 +262,53 @@ test("aggregateChat 工具调用 index 缺失/非数字：续片并入最后槽�
     { choices: [{ index: 0, delta: { tool_calls: [{ index: "  ", id: "b", function: { name: "f2", arguments: "{}" } }] } }] },
   ])
   assert.equal(ws.choices[0].message.tool_calls.length, 2)
+  // 同 id 异 index 归并后，该 index 的无 id 续片不得成孤儿空槽（第十二轮）
+  const orphan = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f", arguments: "A1" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "a", function: { arguments: "A2" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: "A3" } }] } }] },
+  ])
+  const or = orphan.choices[0].message.tool_calls
+  assert.equal(or.length, 1, "无 id 续片必须并入归并槽，不得开孤儿")
+  assert.equal(or[0].function.arguments, "A1A2A3")
+  // takeover → 迟到旧 id 帧 → 新调用无 id 续片：map 不得被迟到帧覆盖回旧槽（audit-123 P2-1）
+  const s1 = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "fa", arguments: '{"k":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "fb", arguments: '{"x":1}' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { arguments: "2}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "!" } }] } }] },
+  ])
+  const s1c = s1.choices[0].message.tool_calls
+  assert.equal(s1c.length, 2)
+  assert.equal(s1c.find((c) => c.id === "a").function.arguments, '{"k":2}', "迟到旧 id 帧归旧槽")
+  assert.equal(s1c.find((c) => c.id === "b").function.arguments, '{"x":1}!', "新调用无 id 续片不得被灌进旧槽")
+  // 迟到旧 id 帧落在异 index：后续该 index 无 id 续片归旧槽，不污染他调用（audit-123 P3-2）
+  const s3 = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "fa", arguments: "A" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "fb", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "a", function: { arguments: "Z" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: "Y" } }] } }] },
+  ])
+  const s3c = s3.choices[0].message.tool_calls
+  assert.equal(s3c.find((c) => c.id === "a").function.arguments, "AZY")
+  assert.equal(s3c.find((c) => c.id === "b").function.arguments, "{}", "B 不得被污染")
+})
+
+test("aggregateChat choice.index 空白串/负数/小数：与 tool 层守卫对齐（audit-123 P3-4/P3-5）", () => {
+  // 空白串视为缺失，跟随最近显式 index，n>1 不误归 choice 0
+  const ws = aggregateChat([
+    { choices: [{ index: 1, delta: { content: "one" } }] },
+    { choices: [{ index: "   ", delta: { content: "-cont" } }] },
+  ])
+  assert.equal(ws.choices.length, 1)
+  assert.equal(ws.choices[0].index, 1)
+  assert.equal(ws.choices[0].message.content, "one-cont")
+  // 负数/小数不再开桶居首，回落最近显式（默认 0）
+  const neg = aggregateChat([
+    { choices: [{ index: -1, delta: { content: "N" } }] },
+    { choices: [{ index: 1.5, delta: { content: "F" } }] },
+    { choices: [{ index: 0, delta: { content: "Z" } }] },
+  ])
+  assert.deepEqual(neg.choices.map((c) => c.index), [0])
+  assert.equal(neg.choices[0].message.content, "NFZ")
 })
