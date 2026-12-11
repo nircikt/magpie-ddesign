@@ -65,6 +65,17 @@ test("filterSseStream 过滤 meta 事件并保留 message 流", async () => {
   assert.equal(text.includes("[DONE]"), true)
 })
 
+test("filterSseStream data 先于 event 的 meta 整体丢弃，不粘连下一事件（audit-143 P3-1）", async () => {
+  const enc = new TextEncoder()
+  const content = 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+  const input = 'data: {"traceId":"t"}\nevent: meta\n\n' + content
+  const stream = new ReadableStream({ start(c) { c.enqueue(enc.encode(input)); c.close() } })
+  const text = await new Response(filterSseStream(stream)).text()
+  assert.equal(text.includes("traceId"), false, "data-first 的 meta 数据须随事件整体丢弃，不得提前漏出")
+  assert.equal(text.includes("hello"), true, "后续内容事件须保留")
+  assert.match(text, /data: \{"choices"[^\n]*\n\n/, "内容事件须独立成事件（有空行分隔），不与 meta 粘连")
+})
+
 test("aggregateChat 乱序/缺 index 的 tool_calls 分片压实成稠密数组，不出 [null,…]", () => {
   const out = aggregateChat([
     { choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: "t2", function: { name: "f2", arguments: "{}" } }] } }] },

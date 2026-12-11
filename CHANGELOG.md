@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.0.21 — 2026-12-12
+
+第二十轮全面自检（audit-143 独立交叉全读 models/sse/index/manifest/fetch-impl/hooks/points + 主会话新角度探针）。修 1 处 P2（1.0.20 自身引入的回归）+ 1 处 P3 协议加固，无 P1。
+
+- **修 P2-1（流式错误帧+内容帧同块被内容判据短路，1.0.20 回归）**：1.0.20 的流式空回复 peek 循环先判内容（`readChatPayload`+`isEmptyReply`）后判错误（`upstreamErrorFromText`），当上游把错误帧与内容帧放进同一网络块时，内容判据先 break → 200 假成功，而相同响应非流式返回 404。**探针实证**：CE-011 错误帧+内容帧同块，`ERROR_THEN_CONTENT`/`CONTENT_THEN_ERROR` 两种顺序 stream:true→200、stream:false→404。**修法**：peek 每轮先执行 `upstreamErrorFromText(acc)`，命中即 cancel reader 返回错误，再判有效内容。错误判据优先保证流式/非流式同口径，且内容帧（choices 在场）永不被误判为错误。
+- **修 P3-1（filterSseStream 逐行过滤在 data 先于 event 时漏 meta 并粘连）**：SSE 协议允许 `data:` 字段先于 `event:`；旧版逐行即时输出，data 在识别 meta 前已漏出，后续空行又因 skipping 被吞，致 meta 与下一事件粘连成非法 payload。**探针实证**：`data:{traceId}\nevent:meta\n\n`+内容 → 旧版 traceId 漏出且粘连。**修法**：改为按完整事件（空行分隔）缓冲，解析最终事件名后整体保留/丢弃，EOF 同样冲刷完整事件；event: 行仍只记名不输出（与旧版一致）。注：上游实际恒为 event:meta 在前，data-first 属协议兼容边缘加固。
+- **audit-143 交叉确认（非 bug）**：models.mjs 873 行全读（25 文本/41 媒体=7 图+34 视频、12 可用文本、14 免费=7 组×2、15 组重复 apiId 全为 I2V/V2V 变体、apiIdOf 往返 0 失败、specOf 双变体 0 失败、唯一空 resolutions 为已知非 bug）；hooks 53 模型契约逐条断言（modalities 类别数组/五类布尔/tool_call vs toolcall/context/free 两出口一致）；index 仅导出 DDesignPlugin+_internal、fetcher 实例隔离 1,2,3,3；numOrNull 六出口同口径、usageHook amount=null 窗口顺序正确；空串+size 优先级（size=1024x1792 时空 ratio 取 parsed、显式 ratio 覆盖 size）；replayStream done=true 输出 buffered 后关闭不再读 reader。
+- **主会话新角度探针（非 bug）**：normalizeTask 状态优先级（FINISHED+FAIL→failed、null+SUCCEED→done、worksItems:[] 回退 results、RUNNING→ neither）；7 条免费 I2V specOf 全落 I2V；filterSseStream error 放行/meta 过滤/CRLF 归一。
+- **变异验证**：回退 P2-1 错误判据（if(false)）→ 错误+内容同块用例 RED；回退 P3-1 为逐行即时输出 → data-first meta 用例 RED；恢复均 GREEN。
+- **回归**：`node --test` **165 通过 / 0 失败**（163→165，新增错误+内容同块×2 顺序、data-first meta 共 2 例）；`node scripts/check.mjs` **70 / 0**。无乱码。
+
 ## 1.0.20 — 2026-12-12
 
 第十九轮全面自检（audit-141 独立交叉全读 auth/media/http/asset/browser-login/credential/hooks/points + 主会话新角度探针）。共修 7 处 P3，无 P1/P2。每处均探针复现 + 回归用例 + 变异验证。

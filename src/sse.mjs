@@ -169,13 +169,28 @@ export function readChatPayload(text) {
 /** 只跳过确知没有内容的事件名；`error` 之类要放行，否则错误信息会在流里凭空消失。 */
 const IGNORED_EVENTS = new Set(["meta", "ping", "heartbeat", "keep-alive", "keepalive"])
 
-/** 过滤 SSE 流里没有正文的事件（meta/ping），其余原样交给宿主。 */
+/** 过滤 SSE 流里没有正文的事件（meta/ping），其余原样交给宿主。
+ *  按完整事件（空行分隔）缓冲后再决定保留/丢弃：SSE 允许 data: 先于 event:，
+ *  逐行即时输出会在识别 meta 前漏出 data、又因 skipping 吞掉事件分隔符致粘连（audit-143 P3-1）。 */
 export function filterSseStream(body) {
   if (!body) return body
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
-  let skipping = false
+  let eventLines = []
+  let eventName = ""
+  const flushEvent = (controller) => {
+    if (eventLines.length && !IGNORED_EVENTS.has(eventName.trim().toLowerCase())) {
+      controller.enqueue(encoder.encode(eventLines.join("\n") + "\n\n"))
+    }
+    eventLines = []
+    eventName = ""
+  }
+  const takeLine = (trimmed) => {
+    // event: 行只记录事件名、不输出（与旧版一致）；data/注释行入事件缓冲
+    if (trimmed.startsWith("event:")) { eventName = trimmed.slice(6); return }
+    eventLines.push(trimmed)
+  }
   return body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
       buffer += decoder.decode(chunk, { stream: true })
@@ -184,22 +199,15 @@ export function filterSseStream(body) {
         const line = buffer.slice(0, index + 1)
         buffer = buffer.slice(index + 1)
         const trimmed = line.replace(/\r?\n$/, "")
-        if (trimmed.startsWith("event:")) {
-          skipping = IGNORED_EVENTS.has(trimmed.slice(6).trim().toLowerCase())
-          continue
-        }
-        if (trimmed === "") {
-          if (!skipping) controller.enqueue(encoder.encode("\n"))
-          skipping = false
-          continue
-        }
-        if (skipping) continue
-        controller.enqueue(encoder.encode(`${trimmed}\n`))
+        if (trimmed === "") { flushEvent(controller); continue }
+        takeLine(trimmed)
       }
     },
     flush(controller) {
-      if (buffer && !skipping) controller.enqueue(encoder.encode(buffer))
-      controller.enqueue(encoder.encode("\n"))
+      const tail = buffer.replace(/\r?\n$/, "")
+      if (tail) takeLine(tail)
+      buffer = ""
+      flushEvent(controller)
     },
   }))
 }

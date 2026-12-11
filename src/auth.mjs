@@ -708,10 +708,12 @@ export function loaderHook(fetcher = null) {
           let cur = await readWithIdle(reader)
           for (;;) {
             if (cur.value) { buffered.push(cur.value); acc += decoder.decode(cur.value, { stream: true }) }
-            const payload = readChatPayload(acc)
-            if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
+            // 错误判据必须先于内容判据：错误帧与内容帧落在同一网络块时，
+            // 先判内容会 break 短路掉错误，给宿主 200 假成功（非流式同响应是 4xx）（audit-143 P2-1）。
             const broken = upstreamErrorFromText(acc)
             if (broken) { await reader.cancel().catch(() => {}); return broken }
+            const payload = readChatPayload(acc)
+            if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
             if (cur.done) { streamDone = true; break }
             cur = await readWithIdle(reader)
           }

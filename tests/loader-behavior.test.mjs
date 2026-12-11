@@ -598,6 +598,22 @@ test("流式有内容仍 200 透传：空回复检测不误伤正常流（audit-
   }
 })
 
+test("流式错误帧+内容帧同块：错误优先于内容，不给 200 假成功（audit-143 P2-1）", async () => {
+  const plugin = await DDesignPlugin()
+  const err = "event: error\ndata: {\"code\":\"CE-011\",\"message\":\"model denied\"}\n\n"
+  const content = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+  for (const payload of [err + content, content + err]) {
+    const stub = stubUpstream(() => sseResponse(payload))
+    try {
+      const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+      assert.equal(response.status, 404, "CE-011 错误帧须优先于内容判据，流式与非流式同口径（404）")
+      assert.equal((await response.json()).error.type, "model_not_found")
+    } finally {
+      stub.restore()
+    }
+  }
+})
+
 test("带空格首帧去重：refImageMax=0 的 I2V 模型不把合法首帧算成额外参考而假 400（audit-133 P2-2）", async () => {
   const plugin = await DDesignPlugin()
   const stub = stubMediaUpload()
