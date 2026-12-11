@@ -7,6 +7,7 @@
 //   ④ auth.usage      堆豆、今日到期、任务进度、卡片按钮
 //   ⑤ auth.checkin    每日签到 + 领取任务奖励
 //   ⑥ auth.action     卡片上的「领取任务与签到奖励」「打开活动页」「刷新堆豆」
+//   ⑦ tool            只读工具：balance / tasks / records / generating（凭据复用本插件登录态）
 //
 // ⚠ 入口只导出 DDesignPlugin 与 _internal：多导出一个函数，magpie 会当成第二个插件。
 
@@ -14,6 +15,7 @@ import { readFileSync } from "node:fs"
 import { PROVIDER } from "./src/context.mjs"
 import { configHook, modelsHook } from "./src/hooks.mjs"
 import { actionHook, checkinHook, loaderHook, methodsHook, usageHook } from "./src/auth.mjs"
+import { createTools } from "./src/tools.mjs"
 import { providerManifest } from "./src/manifest.mjs"
 
 const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
@@ -36,6 +38,7 @@ export const DDesignPlugin = async (input, options) => {
       action: actionHook(fetcher),
     },
     provider: { id: PROVIDER, models: modelsHook() },
+    tool: createTools({ fetcher }),
   }
 }
 

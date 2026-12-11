@@ -6,7 +6,7 @@
 // 图片/视频模型来自 /api/v1/aigc/model/listIntegrateModel/new 的公开目录，
 // freeCount 就是站点自己给的免费额度次数（0 表示没有免费额度）。
 //
-// 每条媒体模型还带站点自己下发的输入约束（由 _tmp_gen_models.mjs 从实时目录快照生成），
+// 每条媒体模型还带站点自己下发的输入约束（从实时目录快照生成），
 // media.mjs 用它做入参校验：图片看 resolutions/ratios/genCounts/uploadMax/uploadRequired/promptMax，
 // 视频看 resolutions/ratios/durations/promptMax/firstFrame/lastFrame/refImageMax/refVideoMax/videoGenerateType。
 // refImageMax / refVideoMax 取 refUploadConfig.uploadRules 里各条规则的最大值（多规则模型取上限）。
@@ -840,10 +840,11 @@ export const MEDIA_MODELS = [
   },
 ]
 
-// 站内目录用 publicId 作为生成任务的 modelId；同一个 publicId 会同时出现在 V2V 与 I2V，
-// 这里只留第一条，生成时按 body.model 的展示名决定分组。
+// 按展示 id 索引（id 唯一，无去重）：modelKnown/apiIdOf 用展示名查 apiId。
 export const MEDIA_BY_ID = new Map(MEDIA_MODELS.map((model) => [model.id, model]))
 
+// 站内目录用 publicId 作为生成任务的 modelId；同一个 publicId 会同时出现在 V2V 与 I2V，
+// 这里只留第一条，生成时按 body.model 的展示名决定分组（specOf 按名精确匹配）。
 export const MEDIA_BY_API_ID = (() => {
   const map = new Map()
   for (const model of MEDIA_MODELS) if (!map.has(model.apiId)) map.set(model.apiId, model)
@@ -865,9 +866,4 @@ export function apiIdOf(modelId) {
   if (MEDIA_BY_API_ID.has(bare)) return bare
   if (/^[0-9a-f]{32}$/i.test(bare)) return bare
   return raw
-}
-
-/** 文本模型的展示名（同名就用官方 label）。 */
-export function textModelEntries() {
-  return TEXT_MODELS.filter((model) => model.available)
 }

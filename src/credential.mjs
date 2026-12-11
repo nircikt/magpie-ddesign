@@ -52,16 +52,6 @@ export function readCredential(auth) {
   return { cookie, csrf: csrfOf(auth, cookie) }
 }
 
-export function hasCredential(auth) {
-  return cookieOf(auth).length > 0
-}
-
-/** 账号展示名：优先站点昵称，其次 uid。 */
-export function accountLabelOf(auth) {
-  const metadata = auth?.metadata ?? {}
-  return String(metadata.username || metadata.nickname || auth?.accountId || "").trim()
-}
-
 /** 稳定账号 id：站点 userId > accountId > Cookie 指纹（不能拿 Cookie 片段，那是凭据）。 */
 export function accountIdOf(user, cookie) {
   for (const value of [user?.userId, user?.uid, user?.id, user?.accountId, user?.memberId]) {

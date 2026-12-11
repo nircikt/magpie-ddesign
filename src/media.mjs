@@ -7,14 +7,11 @@ import { DesignError, request } from "./http.mjs"
 import { MEDIA_BY_API_ID, MEDIA_MODELS } from "./models.mjs"
 
 export const IMAGE_RATIOS = ["16_9", "4_3", "3_2", "1_1", "2_3", "3_4", "9_16"]
-export const IMAGE_CLARITIES = ["1K", "2K", "4K"]
-export const VIDEO_CLARITIES = ["480P", "720P", "1080P"]
 
 // 站点只用 SUCCEED/FINISHED，但近义词和大小写一变就永不完成，这里放宽。
-const DONE_STATES = ["FINISHED", "SUCCESS", "SUCCEED", "SUCCEEDED", "COMPLETED", "DONE"]
-const DONE_STATUS = ["SUCCEED", "SUCCESS", "SUCCEEDED", "FINISHED", "COMPLETED", "DONE"]
-const FAILED_STATES = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
-const FAILED_STATUS = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
+// state 与 status 共用同一组成员（audit-149 B4：原先四常量两两重复）。
+const DONE_WORDS = ["FINISHED", "SUCCESS", "SUCCEED", "SUCCEEDED", "COMPLETED", "DONE"]
+const FAILED_WORDS = ["FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "REJECT", "REJECTED", "STOP", "STOPPED", "KILLED", "TIMEOUT"]
 const upper = (value) => String(value ?? "").trim().toUpperCase()
 
 /** 表格里常见的 size 写法 -> {width,height}；兼容 "1024x1024"、"1024*1024"、"1024X1024"、全角 "１０２４ｘ１０２４"。 */
@@ -48,6 +45,16 @@ export function clarityOf({ width, height } = {}) {
   if (longest >= 3000) return "4K"
   if (longest >= 1800) return "2K"
   return "1K"
+}
+
+/** 视频 size 映射清晰度：按短边（"P" 语义）落 480P/720P/1080P。
+ *  图片 clarityOf 用长边推 1K/2K/4K，视频不能复用——1920x1080 曾被静默降 720P（audit-149 A3）。 */
+export function videoClarityOf({ width, height } = {}) {
+  const short = Math.min(Number(width) || 0, Number(height) || 0)
+  if (!short) return null
+  if (short >= 1080) return "1080P"
+  if (short >= 720) return "720P"
+  return "480P"
 }
 
 function constraintOf(model) {
@@ -99,8 +106,8 @@ export function normalizeTask(record) {
   const works = (Array.isArray(rawWorks) ? rawWorks : []).map(normalizeWorks).filter((item) => item.url)
   const state = upper(record?.state)
   const status = upper(record?.status)
-  const failed = FAILED_STATES.includes(state) || FAILED_STATUS.includes(status)
-  const doneFlags = [state ? DONE_STATES.includes(state) : null, status ? DONE_STATUS.includes(status) : null].filter((flag) => flag !== null)
+  const failed = FAILED_WORDS.includes(state) || FAILED_WORDS.includes(status)
+  const doneFlags = [state ? DONE_WORDS.includes(state) : null, status ? DONE_WORDS.includes(status) : null].filter((flag) => flag !== null)
   return {
     publicId: record?.publicId ?? null,
     state: record?.state ?? null,
@@ -320,6 +327,15 @@ export function checkVideoInput({ apiId, model, prompt, imageCount = 0, videoCou
   return { spec, text }
 }
 
+/** 建单 POST 超时：任务可能已提交（堆豆可能已扣），转非重试语义，防宿主重发整单重复扣豆（audit-149 A7）。
+ *  连接层 NETWORK 错误（请求大概率没发出）维持原样可重试；只有 TIMEOUT（已发出无响应）才歧义。 */
+function asSubmitError(error) {
+  if (error instanceof DesignError && error.code === "TIMEOUT") {
+    return new DesignError("建单请求超时，任务可能已提交；请勿直接重试以免重复扣豆，先查生成历史确认", { code: "SUBMIT_TIMEOUT", status: 504, payload: error.payload })
+  }
+  return error
+}
+
 /**
  * 出图。refs 是已上传的站内 fileId（参考图/图生图），走 picFiles 字段。
  * 尺寸、比例、清晰度、张数都按该模型自己的 allowedValues 纠偏，避免请求非法值被上游拒。
@@ -365,7 +381,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
     signal,
     retries: 0,
     timeoutMs: 60_000,
-  })
+  }).catch((error) => { throw asSubmitError(error) })
   if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
   return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, count, width: dims.width, height: dims.height, refs: refList.length }, raw: data }
 }
@@ -391,7 +407,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
   const ratioWanted = String(ratio ?? "").trim() || undefined
   const clarityWanted = String(clarity ?? "").trim() || undefined
   const chosenRatio = pickRatio(spec?.ratios, ratioWanted ?? ratioOf(parsed) ?? "16_9")
-  const chosenClarity = pickClarity(spec?.resolutions, clarityWanted ?? "720P")
+  const chosenClarity = pickClarity(spec?.resolutions, clarityWanted ?? videoClarityOf(parsed) ?? "720P")
   const chosenDuration = pickDuration(spec?.durations, duration, 5)
   const body = {
     modelId: apiId,
@@ -418,7 +434,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
     signal,
     retries: 0,
     timeoutMs: 60_000,
-  })
+  }).catch((error) => { throw asSubmitError(error) })
   if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
   return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, duration: chosenDuration, type: type ?? "T2V", refs: picFiles.length + (lastFrame ? 1 : 0) }, raw: data }
 }

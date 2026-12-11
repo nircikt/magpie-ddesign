@@ -239,11 +239,18 @@ function assertNotTruncated(bytes) {
  * 上传一份参考素材，返回站内 fileId。
  * @returns {Promise<{fileId:string, url?:string, name:string}>}
  */
-export async function uploadAsset(credential, source, { fileName, signal, fetcher } = {}) {
+export async function uploadAsset(credential, source, { fileName, signal, fetcher, accept = "any" } = {}) {
   const { bytes, mime } = await bytesOf(source, { signal, httpFetch: fetcherOf(credential) })
   if (!bytes.length) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
+  const sniffed = sniffExt(bytes)
+  // AVIF 站点拒收：嗅探认出 avif 时优先于文件名扩展名拒收（audit-149 A4：带 .png 名曾穿透上传链）。
+  if (sniffed === "avif") throw new DesignError("站点不接受 AVIF 参考素材，请改用 png/jpg/webp", { code: "UNSUPPORTED_MEDIA", status: 400 })
   const namedExt = extOf(fileName, mime)
-  const ext = namedExt === "bin" ? sniffExt(bytes) : namedExt
+  const ext = namedExt === "bin" ? sniffed : namedExt
+  // 按真实字节类别判图/视频：图片模型拒收视频参考，URL/base64 与 multipart 同口径（audit-149 A2）。
+  const isVideo = /^(mp4|mov|webm|m4v)$/i.test(sniffed) || /^video\//i.test(mime)
+  if (accept === "image" && isVideo) throw new DesignError("图片模型不接受视频参考素材，请改用视频模型", { code: "UNSUPPORTED_MEDIA", status: 400 })
+  if (accept === "video" && !isVideo) throw new DesignError("视频参考必须是视频素材（mp4/mov/webm）", { code: "UNSUPPORTED_MEDIA", status: 400 })
   const name = assertMediaName(fileName && /\.[a-z0-9]+$/i.test(fileName) ? fileName : `reference-${Date.now()}.${ext}`)
   const contentType = mime && mime !== "application/octet-stream" ? mime : mimeOf(ext)
 
@@ -296,7 +303,7 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
 }
 
 /** 批量上传，保序；任何一张失败整体失败（生成请求不能缺图）。支持 URL/字符串与 {bytes,name} 两种来源。 */
-export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher } = {}) {
+export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher, accept = "any" } = {}) {
   const list = (Array.isArray(sources) ? sources : [sources]).filter((item) => item != null && item !== "")
   const out = []
   try {
@@ -305,7 +312,7 @@ export async function uploadAssets(credential, sources, { prefix = "reference", 
       const isBlobSource = item && typeof item === "object" && !(item instanceof Uint8Array) && !Buffer.isBuffer(item) && item.bytes
       const source = isBlobSource ? item.bytes : item
       const fileName = isBlobSource && item.name ? item.name : `${prefix}-${index + 1}`
-      out.push(await uploadAsset(credential, source, { fileName, signal, fetcher }))
+      out.push(await uploadAsset(credential, source, { fileName, signal, fetcher, accept }))
     }
   } catch (error) {
     // 批量上传后续失败时，前面已 confirm 的素材也是孤儿（站点无删除端点）：把已成功清单

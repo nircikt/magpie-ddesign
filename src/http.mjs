@@ -166,7 +166,7 @@ const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_
 const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST", "PROMPT_TOO_LONG", "MISSING_REFERENCE"])
 const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
 const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
-const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
+export const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
 
 /** 只有这些码才代表「额度真的没了」；普通数字 429 是限流，不是欠费。 */
 export function isQuotaCode(value) {
@@ -235,8 +235,8 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (code === "NO_PUBLIC_ID") {
     status = 502
     type = "upstream_error"
-  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED" || code === "TASK_EMPTY") {
-    // 任务已经提交（堆豆已经扣了），绝不能给个让宿主重试的状态码
+  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED" || code === "TASK_EMPTY" || code === "SUBMIT_TIMEOUT") {
+    // 任务已经提交（堆豆已经扣了）/建单超时可能已提交，绝不能给个让宿主重试的状态码
     status = 504
     type = "upstream_error"
   } else if (code === "ABORTED") {

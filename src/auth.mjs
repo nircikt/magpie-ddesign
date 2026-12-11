@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto"
 import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
-import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, CREDIT_WORDS } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
@@ -154,7 +154,7 @@ export function usageHook(fetcher = null) {
         ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
-          display: `可领 ${tasks.filter((task) => !task.finished && task.taskType !== "EVERYDAY").length} / ${tasks.length} 个`,
+          display: `待完成 ${tasks.filter((task) => !task.finished && task.taskType !== "EVERYDAY").length} / ${tasks.length} 个`,
           aside: true,
         }] : []),
       ]
@@ -324,10 +324,15 @@ export async function parseMediaRequest(init) {
 /** 把 multipart 里的文件转成上传层能吃的形式（字节 + 带扩展的文件名 + 图/视频类别）。 */
 export async function filesToSources(files) {
   const out = []
+  const seen = new Set()
   for (let index = 0; index < files.length; index += 1) {
     const file = files[index]
     if (!file?.arrayBuffer) continue
     const bytes = Buffer.from(await file.arrayBuffer())
+    // 逐字节相同的文件去重，与 refSourcesOf 的二进制指纹去重同口径（audit-149 A5：multipart 曾重复上传）。
+    const fingerprint = createHash("sha256").update(bytes).digest("hex")
+    if (seen.has(fingerprint)) continue
+    seen.add(fingerprint)
     const type = String(file.type ?? "")
     let ext = /png/i.test(type) ? "png" : /jpe?g/i.test(type) ? "jpg" : /webp/i.test(type) ? "webp" : /gif/i.test(type) ? "gif" : /mp4/i.test(type) ? "mp4" : /mov/i.test(type) ? "mov" : /webm/i.test(type) ? "webm" : ""
     // 未知 MIME 不能瞎兜底成 png：GIF 字节标成 image/png 传上去站点照样拒。
@@ -358,7 +363,7 @@ async function handleImage(credential, init) {
   const sources = [...images, ...fileSources]
   // 先把纯参数校验跑完再上传：prompt 超长/参考图超限的请求不该先把素材传到站点。
   checkImageInput({ apiId, model: body.model, prompt: body.prompt, refCount: sources.length })
-  const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal }) : []
+  const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal, accept: "image" }) : []
   const task = await createImage(credential, {
     apiId,
     model: String(body.model ?? ""),
@@ -413,10 +418,10 @@ async function handleVideo(credential, init) {
     hasFirstFrame: Boolean(firstSource),
     hasLastFrame: Boolean(lastSource),
   })
-  const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal }) : []
-  const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal }) : []
-  const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal }) : []
-  const videoUploads = videoList.length ? await uploadAssets(credential, videoList, { prefix: "ref-video", signal: init?.signal }) : []
+  const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal, accept: "image" }) : []
+  const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal, accept: "image" }) : []
+  const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal, accept: "image" }) : []
+  const videoUploads = videoList.length ? await uploadAssets(credential, videoList, { prefix: "ref-video", signal: init?.signal, accept: "video" }) : []
   const imageRefs = imageUploads.map((item) => item.fileId)
   const videoRefs = videoUploads.map((item) => item.fileId)
   const task = await createVideo(credential, {
@@ -473,7 +478,9 @@ function chatErrorResponse(status, message, { quota = false } = {}) {
       : status === 404 ? "model_not_found"
         : status === 429 ? "rate_limit_error"
           : "upstream_error"
-  const quotaHit = status === 429 && (quota || /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i.test(message))
+  // 402 是天然欠费语义，与 errorResponse 同口径打 credit 标记（audit-149 A1：chat 路径曾漏 402）；
+  // 共用 CREDIT_WORDS，避免两套映射器词表漂移。
+  const quotaHit = status === 402 || (status === 429 && (quota || CREDIT_WORDS.test(message)))
   const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
   const headers = { "content-type": "application/json" }
   // 403 是「这个模型不让你用」，不是登录失效：标 kept 免得宿主把账号摘掉。
@@ -500,7 +507,8 @@ export function upstreamErrorFromText(text) {
     const rawCode = json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
     const numeric = Number(rawCode)
-    const message = json.message ?? json.msg ?? json.error?.message ?? json.error
+    const rawMessage = json.message ?? json.msg ?? json.error?.message ?? (typeof json.error === "string" ? json.error : null)
+    const message = rawMessage ?? "堆友返回了错误"
     const bad = Boolean(json.error) || json.success === false || byCode >= 400 || (numeric >= 400 && numeric < 600)
     if (!bad) return null
     const status = byCode >= 400 ? byCode : numeric >= 400 && numeric < 600 ? numeric : 502
@@ -693,11 +701,11 @@ export function loaderHook(fetcher = null) {
             if (broken) return broken
             const payload = readChatPayload(text)
             if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            const reply = jsonFromPayload(payload, requestedModel || parsedBody?.model)
+            // 空回复先判再构造，别白造一个马上丢弃的 Response（audit-149 B9）。
             if (isEmptyReply(payload)) {
               return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
             }
-            return reply
+            return jsonFromPayload(payload, requestedModel || parsedBody?.model)
           }
           if (!/text\/event-stream/i.test(ctype)) {
             const text = await readTextWithIdle(response)

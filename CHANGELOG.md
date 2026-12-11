@@ -1,6 +1,21 @@
 # 更新记录
 
-## 1.0.24 — 2026-12-12
+## 1.0.25 — 2026-12-12
+
+第二十三轮：全代码三维体检（bug / 臃肿 / 功能遗漏）。audit-149 独立审计 + 主会话逐条复现，8 个 bug 全修、死代码清理、补齐 4 个只读工具（此前插件零 tool，流水查询等能力实现了却没暴露）。
+
+- **修 A1（chat 路径 402 不打 credit 标记）**：chatErrorResponse 的 quotaHit 只认 429，402（天然欠费）漏标 credit:"exhausted"，与 errorResponse 口径漂移，宿主可能对欠费账号继续重试。**修法**：quotaHit 加 status===402；CREDIT_WORDS 从 http.mjs 导出共用，两套映射器词表不再各写一份。复现：chat 402 信封修前 credit=undefined，修后 exhausted。
+- **修 A2（图片链 JSON 路径视频参考仍当图上传，上轮修漏）**：1.0.24 只拦了 multipart 视频文件，JSON 的 image:[url/base64] 视频参考照样上传下单。**修法**：uploadAsset/uploadAssets 加 accept 选项，按真实字节嗅探判类别——accept:image 拒视频、accept:video 拒图片，拒在 assetCreate 之前（零孤儿）；handleImage 全部参考上传 accept:image，handleVideo 图/视频参考分别 accept:image/video。复现：JSON image:[cdn mp4] 修前 200 且 assetCreate 收到 reference-*.mp4，修后 400 零上传。
+- **修 A3（视频 size 被静默降清晰度）**：createVideo 只看显式 clarity，size:"1920x1080" 落默认 720P，README 宣称支持 size 属夸大。**修法**：新 videoClarityOf 按短边映射 480P/720P/1080P（图片 clarityOf 用长边推 1K/2K/4K，不能复用），显式 clarity 仍优先。复现：1920x1080 修前 clarity=720P，修后 1080P。
+- **修 A4（AVIF 带 .png 文件名穿透上传链）**：namedExt 非 bin 时跳过嗅探，AVIF 改名 pic.png 直传站点必废。**修法**：sniffExt 认出 avif 时无条件优先拒收（UNSUPPORTED_MEDIA 400），multipart 与 URL/base64 同口径。
+- **修 A5（multipart 重复文件重复上传）**：filesToSources 不去重，同字节两张图传两次扣两次素材。**修法**：按 sha256(bytes) 去重，与 refSourcesOf 的二进制指纹去重同口径。
+- **修 A6（error:{} 报成 [object Object]）**：upstreamErrorFromText 消息兜底链最后一环 json.error 可能是对象，String 后成 [object Object]。**修法**：error 非字符串时不作消息来源，落描述性兜底「堆友返回了错误」（V3）。
+- **修 A7（建单 POST 超时给可重试 503，宿主重试可能重复扣豆）**：createImage/createVideo 超时（请求已发出、无响应、任务可能已建）走 TIMEOUT→503 retryable，宿主重试整单=双倍扣豆风险。**修法**：建单超时转 SUBMIT_TIMEOUT 504 非重试语义，消息明示「请勿直接重试，先查生成历史/在途任务确认」；连接层 NETWORK（请求大概率没发出）维持可重试。配套 generating/records 工具供核对。
+- **修 A8（用量卡「可领 N」误导）**：统计的是未完成非每日任务，多数需站内先完成动作，「可领」暗示点了就到账。**修法**：措辞改「待完成 N / 总数」，README 同步。
+- **臃肿清理**：删死导出 textModelEntries/hasCredential/accountLabelOf/pluginVersion/TASK_KIND_LABELS 与 4 个死端点常量（userCheck/pointDetail/memberRecords/myRecords）、死常量 IMAGE_CLARITIES/VIDEO_CLARITIES；DONE_STATES/DONE_STATUS、FAILED_STATES/FAILED_STATUS 四常量两两重复合并为 DONE_WORDS/FAILED_WORDS；非流式空回复先判再构造（原先白造一个马上丢弃的 Response）；models.mjs 两处失准注释修正（已删脚本名引用、MEDIA_BY_ID/API_ID 注释错位）。models.mjs 数据快照的 ratios 重复展开为可审计性刻意保留，不压缩。
+- **功能补全（此前零 tool）**：新增 src/tools.mjs 四个只读工具 balance/tasks/records/generating，凭据复用本插件 plugin-auth.json 登录态（ctx.directory 有 store 优先，否则 MAGPIE_CONFIG>XDG_CONFIG_HOME>~/.config/magpie），多账号 account 参数精确匹配、匹配不到列出可用账号绝不静默落别号；ctx.abort 穿透；返回值绝不含 Cookie；records 的 pageNo/pageSize 手工钳制（Number(null)=0 会吞缺省，已按 null/空串→缺省处理）；generating 原样透传站点数据不编造归一结构（O4）。readRecords 此前实现+测试齐全但生产零调用，正式接线。
+- **变异验证**：A1/A2/A3/A7 逐一回退 → 对应用例各 fail=1，恢复全绿。
+- **回归**：`node --test` **212 通过 / 0 失败**（183→212，新增 audit23.test.mjs 15 例 + tools.test.mjs 14 例）；`node scripts/check.mjs` **73 / 0**（+3 tool 形状断言）。全库 U+FFFD 扫描 0。## 1.0.24 — 2026-12-12
 
 第二十二轮：首次把生成链路（上传→建单→轮询→格式化）端到端真跑通（前 21 轮测试均止步于 assetCreate 的 probe-stop）。audit-147 发现 1 个 P2 + 6 个 P3，全部修复 + 回归 + 变异验证。
 
