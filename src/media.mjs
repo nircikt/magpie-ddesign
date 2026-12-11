@@ -424,7 +424,7 @@ export async function waitForTask(credential, publicId, { intervalMs = 2500, tim
     if (signal?.aborted) throw new DesignError("生成任务已取消", { code: "ABORTED" })
     const task = await taskDetail(credential, publicId, { signal })
     if (task.done) {
-      if (!task.works.length) throw new DesignError("生成完成但没有产物", { code: "TASK_EMPTY", status: 502, payload: task })
+      if (!task.works.length) throw new DesignError("生成完成但没有产物", { code: "TASK_EMPTY", payload: task })
       return task
     }
     if (task.failed) throw new DesignError(`生成失败：${publicId}`, { code: "TASK_FAILED", payload: task })

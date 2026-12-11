@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance, readExpiring, readRecent } from "../src/points.mjs"
+import { claimAll, claimDaily, claimTask, readTasks, readRecords, readBalance, readExpiring, readRecent, normalizeTask } from "../src/points.mjs"
 import { actionHook, usageHook } from "../src/auth.mjs"
 
 const credential = { cookie: "sid=test", csrf: "csrf-test" }
@@ -256,4 +256,23 @@ test("readExpiring/readRecent 同口径 O4：bool/数组不得伪装成到期数
   }
   const ok = await readExpiring({ cookie: "sid=exp-ok", csrf: "c", fetcher: mk(5) })
   assert.equal(ok.pointCount, 5, "正常数字不受影响")
+})
+
+test("claimTask/normalizeTask/readRecords 同口径 O4：bool/数组不得伪装成发放堆豆数（第二十一轮）", async () => {
+  const mk = (pointCount) => async () => usageResponse({ success: true, data: { givePoint: true, pointCount } })
+  for (const bad of [true, [80], "   ", [], "abc"]) {
+    const r = await claimTask({ cookie: "sid=claim-o4", csrf: "c", fetcher: mk(bad) }, "EVERYDAY_LOGIN")
+    assert.equal(r.granted, true, "givePoint=true 仍算发放")
+    assert.equal(r.pointCount, 0, `claimTask ${JSON.stringify(bad)} 不得伪造豆数（旧 Number(true)=1 会记「+1 堆豆」）`)
+  }
+  const okStr = await claimTask({ cookie: "sid=claim-ok", csrf: "c", fetcher: mk("80") }, "EVERYDAY_LOGIN")
+  assert.equal(okStr.pointCount, 80, "数字串正常")
+  const okNum = await claimTask({ cookie: "sid=claim-ok2", csrf: "c", fetcher: mk(80) }, "EVERYDAY_LOGIN")
+  assert.equal(okNum.pointCount, 80, "数字正常")
+  assert.equal(normalizeTask({ code: "X", rewardCount: "abc" }).reward, 0, "非数字串不得产 NaN")
+  assert.equal(normalizeTask({ code: "X", rewardCount: true }).reward, 0, "bool 不得成 1")
+  assert.equal(normalizeTask({ code: "X", rewardCount: true, reward: 50 }).reward, 50, "rewardCount 病态时回退 reward")
+  assert.equal(normalizeTask({ code: "X", rewardCount: 80 }).reward, 80, "正常奖励不受影响")
+  const rec = await readRecords({ cookie: "sid=rec-count", csrf: "c", fetcher: async () => usageResponse({ success: true, data: { list: [{ count: true }, { count: "12" }, { count: 7 }] } }) })
+  assert.deepEqual(rec.map((r) => r.count), [0, 12, 7], "流水 count 同口径：bool→0、数字串/数字正常")
 })

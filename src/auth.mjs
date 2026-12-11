@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto"
 import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
-import { accountIdOf, readCredential } from "./credential.mjs"
+import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
 import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
@@ -80,7 +80,7 @@ export function methodsHook(fetcher = null) {
         const raw = Array.isArray(inputs) ? inputs[0] : inputs
         const cookie = String(raw ?? "").trim().replace(/^cookie:\s*/i, "")
         if (!cookie.includes("=")) return { type: "failed", error: "把浏览器里 d.design 的整段 Cookie 粘进来（F12 → Application → Cookies）" }
-        const csrf = /(?:^|;\s*)XSRF-TOKEN=([^;]+)/.exec(cookie)?.[1] ?? ""
+        const csrf = csrfOf({}, cookie)
         try {
           const user = await readUser(withFetcher({ cookie, csrf }, fetcher))
           if (!user?.userId) return { type: "failed", error: "这段 Cookie 读不到账号，确认是在 d.design 登录后的 Cookie" }
@@ -481,7 +481,7 @@ export function upstreamErrorFromText(text) {
   const candidates = dataLines.length ? dataLines : [body]
   const envelopeError = (json) => {
     if (!json || typeof json !== "object") return null
-    if (Array.isArray(json.choices) && json.choices.length) return null
+    if (Array.isArray(json.choices) && !isEmptyReply([json])) return null
     const rawCode = json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
     const numeric = Number(rawCode)

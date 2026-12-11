@@ -229,10 +229,10 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (REQUEST_CODES.has(code) || RETRYABLE_ACTIONS.has(code)) {
     status = 400
     type = "invalid_request_error"
-  } else if (code === "NO_PUBLIC_ID" || code === "TASK_EMPTY") {
+  } else if (code === "NO_PUBLIC_ID") {
     status = 502
     type = "upstream_error"
-  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED") {
+  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED" || code === "TASK_EMPTY") {
     // 任务已经提交（堆豆已经扣了），绝不能给个让宿主重试的状态码
     status = 504
     type = "upstream_error"

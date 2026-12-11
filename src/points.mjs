@@ -27,7 +27,7 @@ export function normalizeTask(task) {
     actionType: String(task?.code ?? task?.actionType ?? ""),
     name: String(task?.name ?? ""),
     taskType: String(task?.taskType ?? ""),
-    reward: Number(task?.rewardCount ?? task?.reward ?? 0),
+    reward: numOrNull(task?.rewardCount) ?? numOrNull(task?.reward) ?? 0,
     totalTimes: task?.totalTimes ?? null,
     finishedTimes: task?.finishedTimes ?? null,
     state: String(task?.state ?? ""),
@@ -50,7 +50,8 @@ export async function claimTask(credential, actionType, { signal } = {}) {
   return {
     actionType,
     granted: result?.givePoint === true,
-    pointCount: Number(result?.pointCount ?? 0) || 0,
+    // O4 同口径：Number(true)=1 会把 bool 伪装成「+1 堆豆」记进签到/领取卡片（audit-145 轮主会话）
+    pointCount: numOrNull(result?.pointCount) ?? 0,
   }
 }
 
@@ -144,7 +145,7 @@ export async function readRecords(credential, { pageNo = 1, pageSize = 20, signa
   const data = await request(credential, API.records, { method: "POST", body: { pageNo, pageSize }, signal })
   const list = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
   return list.map((item) => ({
-    count: Number(item?.count ?? 0) || 0,
+    count: numOrNull(item?.count) ?? 0,
     actionType: String(item?.actionType ?? ""),
     desc: String(item?.actionTypeDesc ?? ""),
     createdAt: item?.gmtCreate ?? null,

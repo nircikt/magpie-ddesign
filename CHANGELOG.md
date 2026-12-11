@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.0.22 — 2026-12-12
+
+第二十一轮全面自检：audit-145 独立基线审计 + 主会话复现，修复四组问题。
+
+- 空壳 choices 不再豁免错误信封：仅包含实际正文、reasoning 或工具调用的 choices 才走内容路径。额度错误带空 delta 时保留 429 + credit=exhausted，不再降级为 502 空回复。
+- TASK_EMPTY 与 TASK_FAILED/TASK_TIMEOUT 统一映射为 504；任务已完成且无产物时，保留终局失败语义。NO_PUBLIC_ID 仍为 502。此项验证的是插件映射，未实测宿主自动重试决策。
+- 粘贴 Cookie 登录复用 csrfOf 的单次 URL 解码，坏转义回退原值；Cookie 本体保持原样。已解码 metadata.csrf 不做二次解码。
+- claimTask.pointCount、normalizeTask.reward、readRecords.count 复用 numOrNull，排除 bool/数组强转为奖励数字及 NaN；正常数字/数字串保持，病态计数沿用既有 0 回退，rewardCount 无效时可回退 reward。
+- 证据：修前空壳额度信封解析 null、TASK_EMPTY=502、粘贴 csrf 保留百分号编码；奖励 true=1、[80]=80、非数字 reward=NaN。新增四例行为回归；逐项回退修复均 fail=1，恢复全部通过。
+- 回归：169/169；scripts/check.mjs 70/0。独立审计未发现已证实 P1/P2。CR-only SSE、畸形缺分隔符事件、事件名剥除、SSE 类型下裸 JSON、缺计划信息外观等边缘项留档，未作为本版修复成果。
+
+
 ## 1.0.21 — 2026-12-12
 
 第二十轮全面自检（audit-143 独立交叉全读 models/sse/index/manifest/fetch-impl/hooks/points + 主会话新角度探针）。修 1 处 P2（1.0.20 自身引入的回归）+ 1 处 P3 协议加固，无 P1。
