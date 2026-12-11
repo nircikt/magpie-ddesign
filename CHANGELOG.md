@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.0.18 — 2026-12-12
+
+第十八轮全面自检（主会话逐行深审 models/sse/browser-login/hooks/points + audit-139 独立交叉核验）。共修 2 处：
+
+- **修 P3（points.mjs 余额 null 伪装 0）**：`getBalance`/`getExpiring` 用 `Number(data?.amount ?? 0)`，上游 amount 缺失时返回 0 → usageHook 推 `balance: 0` 窗口 → GUI 显示"堆豆余额 0"误导用户以为额度耗尽（契约 §4：balance 不参与路由，但显示 0 造成认知错误）。**修法**：amount 缺失/null/空串时返回 null，`Number.isFinite` 守卫；usageHook 的 `balance != null` 守卫自然跳过 null 不推窗口。探针：`getBalance` 模拟 amount=null → `{balance: null}`；amount=100 → `{balance: 100}`。
+- **修 P3（sse.mjs 取消穿透 + watchdog 方法错误）**：①原代码 `controller.error()` 在 TransformStream 上不存在（TransformStream 无 error 方法），idle 超时时静默失败不中断流。**修法**：改为 `writer.abort()`。②signal abort 时未 `reader.cancel()`，上游连接继续跑到超时才断（契约 §C7/V2：取消穿透要求 abort 后 cancel reader 防双倍计费）。**修法**：加 onAbort 监听器 → cancelled 标志 → catch 中 `reader.cancel()` → finally 中 `removeEventListener`。探针：AbortController abort 后 reader.cancel 被调用。
+- **audit-139 交叉确认**：models.mjs 873 行全读（TEXT 12/MEDIA image 7+video 34/free 字段判据与 README 一致）、browser-login.mjs 占位骨架正确、hooks.mjs claimAll best-effort 设计与已知项一致、errorResponse MODEL_CODES 与 media.mjs DesignError code 对齐。唯一 P3-1（models.mjs `free: m.free === 0` 判据字面与契约"不只看 rate===0"有偏差）但实际 TEXT_MODELS 全 free=0 确为免费，不计运行时 bug。
+- **变异验证**：回退 points.mjs → usageHook 推 balance:0 窗口（GUI 误导）；回退 sse.mjs → controller.error 静默失败。恢复后均正确。
+- **回归**：`node --test` **152 通过 / 0 失败**；`node scripts/check.mjs` **70 / 0**。无乱码。
+
 ## 1.0.17 — 2026-12-12
 
 第十五轮自检主会话逐项干净（全角输入角落除外，本轮补）；本轮（第十六轮）以 audit-133 独立交叉 + 主会话深审为主，抓到并修复**全角/兼容字符静默降级整类（P2）+ firstMedia 首帧去重假超限（P2）**，共 5 处修复面。每处均附探针实证、回归用例，并对 pickRatio 与 firstMedia 两处做**变异验证**（回退修复→对应测试变红→恢复→变绿，证明测试非空转）。
