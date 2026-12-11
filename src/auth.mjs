@@ -349,7 +349,13 @@ async function handleImage(credential, init) {
   }
   const apiId = apiIdOf(body.model ?? "")
   const { images } = refSourcesOf(body)
-  const sources = [...images, ...(await filesToSources(files))]
+  const fileSources = await filesToSources(files)
+  // 图片模型不接受视频参考：multipart 里混进的 mp4/mov 会被 filesToSources 标 kind:video，
+  // 不能当图片上传下单（白传素材留孤儿 + 必失败的单），与视频链的 kind 分流对齐（audit-147 P2-1）。
+  if (fileSources.some((item) => item.kind === "video")) {
+    throw new DesignError("图片模型不接受视频参考素材，请改用视频模型", { code: "UNSUPPORTED_MEDIA", status: 400 })
+  }
+  const sources = [...images, ...fileSources]
   // 先把纯参数校验跑完再上传：prompt 超长/参考图超限的请求不该先把素材传到站点。
   checkImageInput({ apiId, model: body.model, prompt: body.prompt, refCount: sources.length })
   const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal }) : []
@@ -365,7 +371,13 @@ async function handleImage(credential, init) {
     signal: init?.signal,
   })
   const status = await waitForTask(credential, task.publicId, { intervalMs: 2000, timeoutMs: 600000, signal: init?.signal })
-  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: refs.length })
+  // 请求张数与实回张数不符时如实标注，宿主/agent 可对账（可能少扣或多扣），不静默放行（audit-147 P3-2）。
+  const returned = status.works.length
+  const requested = task.params.count
+  return mediaResult(status.works, {
+    cost: status.costPoint, params: task.params, refs: refs.length, requested, returned,
+    ...(returned !== requested ? { warning: `请求 ${requested} 张，站点实际返回 ${returned} 张` } : {}),
+  })
 }
 
 async function handleVideo(credential, init) {

@@ -223,6 +223,9 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   else if (raw === 403) type = "permission_error"
   else if (raw === 404) type = "model_not_found"
   else if (raw === 429) type = "rate_limit_error"
+  // 其余显式 4xx（400/405/409…，除 402 欠费）是确定性客户端错误，归 invalid_request_error，
+  // 不让 agent 当上游故障反复重试（如外部参考图永久坏链 400，audit-147 P3-4）。
+  else if (raw >= 400 && raw < 500 && raw !== 402) type = "invalid_request_error"
   if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE") {
     status = 401
     type = "authentication_error"
@@ -267,6 +270,13 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   // 否则宿主收不到 credit=exhausted、账号额度卡片不更新（audit-141 P3-7）。
   const quota = status === 402 || (status === 429 && (QUOTA_CODES.has(code) || CREDIT_WORDS.test(message) || creditExhausted(design?.payload, 0)))
   const body = { error: { type, code, message } }
+  // 上传/建单失败时站点可能已留孤儿素材（无删除端点）：把 orphanFileId(s) 暴露给宿主，
+  // 否则清理信息只挂在 payload 里被整体丢弃，永远到不了日志/agent（audit-147 P3-1）。
+  const payload = design?.payload
+  const orphans = Array.isArray(payload?.orphanFileIds) && payload.orphanFileIds.length
+    ? payload.orphanFileIds
+    : payload?.orphanFileId ? [payload.orphanFileId] : null
+  if (orphans) body.error.orphan_file_ids = orphans
   if (quota) {
     body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`
     body.error.credit = "exhausted"

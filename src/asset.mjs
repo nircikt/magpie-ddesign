@@ -167,7 +167,14 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } 
       if (error?.name === "TimeoutError" || timeout.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
       throw new DesignError(`参考素材下载失败：${String(error?.message ?? error)}`, { code: "NETWORK", retryable: true })
     }
-    if (!response.ok) throw new DesignError(`参考素材下载失败 ${response.status}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED" })
+    if (!response.ok) {
+      const ext = response.status
+      // 外部 4xx（除 401）是确定性客户端错误（坏链/过期/防盗链）→400 invalid_request，
+      // 不让 agent 把永久坏链当上游故障反复重试；401 仍不带外部 status（避免宿主摘账号），
+      // 5xx/超时维持上游故障语义（audit-147 P3-4）。
+      const status = ext >= 400 && ext < 500 && ext !== 401 ? 400 : undefined
+      throw new DesignError(`参考素材下载失败 ${ext}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED", status })
+    }
     return { bytes: Buffer.from(await response.arrayBuffer()), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）
@@ -292,12 +299,24 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
 export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher } = {}) {
   const list = (Array.isArray(sources) ? sources : [sources]).filter((item) => item != null && item !== "")
   const out = []
-  for (let index = 0; index < list.length; index += 1) {
-    const item = list[index]
-    const isBlobSource = item && typeof item === "object" && !(item instanceof Uint8Array) && !Buffer.isBuffer(item) && item.bytes
-    const source = isBlobSource ? item.bytes : item
-    const fileName = isBlobSource && item.name ? item.name : `${prefix}-${index + 1}`
-    out.push(await uploadAsset(credential, source, { fileName, signal, fetcher }))
+  try {
+    for (let index = 0; index < list.length; index += 1) {
+      const item = list[index]
+      const isBlobSource = item && typeof item === "object" && !(item instanceof Uint8Array) && !Buffer.isBuffer(item) && item.bytes
+      const source = isBlobSource ? item.bytes : item
+      const fileName = isBlobSource && item.name ? item.name : `${prefix}-${index + 1}`
+      out.push(await uploadAsset(credential, source, { fileName, signal, fetcher }))
+    }
+  } catch (error) {
+    // 批量上传后续失败时，前面已 confirm 的素材也是孤儿（站点无删除端点）：把已成功清单
+    // 连同本次失败的 orphanFileId 一并挂进 payload，供 errorResponse 暴露给宿主排查/手工清理（audit-147 P3-1）。
+    if (error instanceof DesignError) {
+      const confirmed = out.map((item) => item.fileId).filter(Boolean)
+      const own = error.payload?.orphanFileId ? [error.payload.orphanFileId] : []
+      const orphans = [...confirmed, ...own]
+      if (orphans.length) error.payload = { ...(error.payload ?? {}), orphanFileIds: orphans }
+    }
+    throw error
   }
   return out
 }

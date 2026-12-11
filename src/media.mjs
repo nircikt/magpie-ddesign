@@ -120,6 +120,8 @@ export async function listMediaModels(credential, { signal } = {}) {
 // 目录是每张生成图都要用到的前置请求，缓存 5 分钟：连续出图不再每次多打一次全量目录。
 const DIRECTORY_TTL_MS = 5 * 60_000
 const directoryCache = new Map()
+// 并发同 cookie 出图共享同一个在途目录请求，避免缓存写入前各打一次全量目录（audit-147 P3-5）。
+const directoryInflight = new Map()
 
 export async function mediaDirectory(credential, { signal, force = false } = {}) {
   // 全 cookie 指纹做键：尾 32 字符碰撞的两个账号不能共用目录缓存。
@@ -127,9 +129,18 @@ export async function mediaDirectory(credential, { signal, force = false } = {})
   const key = cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
   const hit = directoryCache.get(key)
   if (!force && hit && Date.now() - hit.at < DIRECTORY_TTL_MS) return hit.value
-  const value = await listMediaModels(credential, { signal })
-  directoryCache.set(key, { at: Date.now(), value })
-  return value
+  if (!force && directoryInflight.has(key)) return directoryInflight.get(key)
+  const promise = (async () => {
+    const value = await listMediaModels(credential, { signal })
+    directoryCache.set(key, { at: Date.now(), value })
+    return value
+  })()
+  directoryInflight.set(key, promise)
+  try {
+    return await promise
+  } finally {
+    directoryInflight.delete(key)
+  }
 }
 
 /** 在厂商 allowedValues 里挑合法值；列表为空 = 厂商没限制，原样放行。 */
@@ -409,7 +420,7 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
     timeoutMs: 60_000,
   })
   if (!data?.publicId) throw new DesignError("堆友没有返回任务 id，可能被风控拦下了", { code: "NO_PUBLIC_ID", status: 502, payload: data })
-  return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, duration: chosenDuration, type: type ?? "T2V", refs: picFiles.length }, raw: data }
+  return { publicId: data?.publicId ?? null, params: { ratio: chosenRatio, clarity: chosenClarity, duration: chosenDuration, type: type ?? "T2V", refs: picFiles.length + (lastFrame ? 1 : 0) }, raw: data }
 }
 
 export async function taskDetail(credential, publicId, { signal } = {}) {

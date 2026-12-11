@@ -8,7 +8,7 @@
 |---|---|
 | 登录 | 浏览器登录（手机号 / 扫码），或直接粘贴 Cookie；多账号互不覆盖 |
 | 对话 | OpenAI 兼容的 `/api/agent/v1/chat/completions`，流式与非流式都支持，图片输入随模型能力 |
-| 图片生成 | `/images/generations`，支持 `n`、`size`，按模型自己的白名单纠偏清晰度/比例/张数；`image` / `images` 传参考图（自动上传成站内素材后走图生图） |
+| 图片生成 | `/images/generations`，支持 `n`、`size`，按模型自己的白名单纠偏清晰度/比例/张数；`image` / `images` 传参考图（自动上传成站内素材后走图生图）。产物恒以 `data[].url` 返回（站点产物链接），不支持 `response_format:"b64_json"`；图片模型不接受视频参考素材（混入 mp4/mov 报 400）；请求张数与实回不符时附 `requested`/`returned`/`warning` 字段 |
 | 视频生成 | 插件 loader 接 `/videos/generations`，支持 `duration`、`size`；`image` 传首帧、`last_frame_image` 传尾帧、`reference_images` 传参考图、`reference_videos` 传参考视频，自动按模型分组传 I2V / V2V。注意：宿主公开的 `/v1/videos/generations` 不存在，`/v1/videos` 当前只认内置视频供应商（见下方「已知限制」） |
 | 每日签到 | 每天签到领 80 堆豆，签到结果写进 magpie 的签到记录 |
 | 任务 / 活动 | 读取站内任务列表，一键领取已达成任务的堆豆；活动页一键打开 |
@@ -171,7 +171,7 @@ src/fetch-impl.mjs       宿主注入 fetch 的实例级出口
 src/credential.mjs       登录态解析、账号 id
 src/hooks.mjs            provider 与模型注册
 scripts/check.mjs        交付自检（契约 / 行为 / 卫生，70 项断言）
-tests/                   175 个用例：契约、任务、媒体、登录、行为层（含全角 NFKC、首帧去重、O4 null 守卫、空串默认、流式空回复/错误优先、402 欠费、webm 识别、SSE 事件缓冲）
+tests/                   183 个用例：契约、任务、媒体、登录、行为层（含全角 NFKC、首帧去重、O4 null 守卫、空串默认、流式空回复/错误优先、402 欠费、webm 识别、SSE 事件缓冲）
 ```
 
 ## License

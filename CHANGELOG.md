@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.0.24 — 2026-12-12
+
+第二十二轮：首次把生成链路（上传→建单→轮询→格式化）端到端真跑通（前 21 轮测试均止步于 assetCreate 的 probe-stop）。audit-147 发现 1 个 P2 + 6 个 P3，全部修复 + 回归 + 变异验证。
+
+- **修 P2-1（图片链把视频文件当参考图上传下单）**：multipart 解析无差别收 video/video[] 文件，filesToSources 正确标 kind:video，但 handleImage 无视该字段，mp4 被当图片参考上传塞进 picFiles 下单——白传素材留孤儿 + 必失败的单。**修法**：handleImage 在 uploadAssets 前对 kind==="video" 的 source 抛 UNSUPPORTED_MEDIA 400，与视频链 kind 分流对齐。复现：multipart mp4 POST /images/edits → 修前 200 且 assetCreate 收到 clip.mp4；修后 400 零上传。
+- **修 P3-1（孤儿素材清理信息是死信）**：confirm 失败把 orphanFileId 挂进 error.payload，但 errorResponse 序列化只取 {type,code,message}，payload 整体丢弃，清理信息到不了宿主/日志；批量上传后续失败时前面已 confirm 的 fileId 连 payload 都不记。**修法**：errorResponse 暴露 error.orphan_file_ids；uploadAssets 记录已成功项，后续失败时附 orphanFileIds 清单。
+- **修 P3-2（n>1 时 works 数量与请求不符静默放行）**：宿主收 200 + 少于请求的图，无从对账（可能少扣或多扣）。**修法**：mediaResult extra 补 requested/returned，不符时加 warning 字段。
+- **修 P3-4（外部参考图 4xx → 502 upstream_error）**：永久坏链/防盗链被报成上游故障，agent 反复重试。**修法**：bytesOf 外部 4xx（除 401）带 status:400；errorResponse 对显式 4xx（除 401/403/404/429/402）归 invalid_request_error。401 仍不带外部 status（避免摘账号，502 kept），5xx/超时维持上游故障语义。
+- **修 P3-5（directoryCache 无 in-flight 去重）**：并发同 cookie 出图各打一次全量目录。**修法**：按键共享在途 Promise，缓存写入前并发请求复用同一次目录调用。
+- **修 P3-6（视频 params.refs 与顶层 refs 口径不一致）**：尾帧走 lastFrameFiles 不计入 params.refs，顶层 refs 含尾帧。**修法**：params.refs = picFiles.length + (lastFrame?1:0)，两处同口径。
+- **P3-3（response_format:b64_json 忽略，恒回 url）**：宿主二进制图片解析结构含 url 字段（magpie.exe 字符串表实证），url 形态宿主照收，今天不构成宿主静默失败；对点名要 b64 的 OpenAI 客户端是契约偏离。**处置**：README 明示产物恒以 data[].url 返回、不支持 b64_json（不引入额外下载网络风险）。
+- **变异验证**：七项逐一回退（视频过滤/数量元数据/外部 4xx status/外部 4xx type/孤儿暴露/视频 refs/目录去重）→ 对应用例各 fail=1，恢复均 183/183。
+- **回归**：`node --test` **183 通过 / 0 失败**（175→183，新增 audit22.test.mjs 8 例：P2-1 视频拒收、P3-2 数量不符/相符、P3-4 外部 404→400/401→502、P3-1 孤儿暴露、P3-6 视频 refs、P3-5 目录去重）；`node scripts/check.mjs` **70 / 0**。无乱码。
+- **端到端实证**：文生图/文生视频全链（目录→建单→RUNNING→FINISHED→mediaResult）首次真跑；n>1→picNum 与产物数一致；FAILED→504、EMPTY→504、首帧必填→400、未知模型→404、缺 prompt/n0→400 全部正确。ossPut 刻意用 node:https 直连（宿主 HTTPS_PROXY 会掐断 aliyuncs，实测 ECONNRESET），非 bug。
+
 ## 1.0.23 — 2026-12-12
 
 第二十一轮收尾：把上一版「留档未修」的协议边缘与外观项全部修掉，不再留尾巴。audit-145 的 P3-4/5/6/7/8/9 六项逐一复现 + 修复 + 回归 + 变异验证。
