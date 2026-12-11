@@ -52,6 +52,8 @@ export function aggregateChat(chunks, { model } = {}) {
     choices: [],
   }
   const byIndex = new Map()
+  // 上游 index → 实际槽位：复用槽的新调用（takeover）之后，同 index 的续片要路由到新槽
+  const slotMaps = new WeakMap()
   const choiceAt = (index) => {
     if (!byIndex.has(index)) byIndex.set(index, { index, message: { role: "assistant", content: "" }, finish_reason: null })
     return byIndex.get(index)
@@ -76,11 +78,26 @@ export function aggregateChat(chunks, { model } = {}) {
       if (Array.isArray(delta.tool_calls)) {
         message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
         for (const call of delta.tool_calls) {
-          // index 缺失/非法（null/""/负数/非整数）时：带 id 的是新调用（开新槽），不带 id 的是续片（并入最后槽）——
-          // 续片落新槽会把单调用拆成两条坏调用，null/"" 被 Number 转成 0 又会把新调用并进槽 0，
-          // -1/1.5 当槽位用则是数组属性、压实时整条静默丢失（audit-115 P3-2 + audit-117 P3-1/P3-2）
+          // 槽位解析（audit-115/117/119 三轮 corners 收口）：
+          // ① 合法 index = 非负整数且 ≤1024：2^32-1 是数组属性会被压实静默丢，1e8 会让 filter 遍历亿级槽挂死；
+          // ② 同 index 带不同新 id = 复用槽的新调用（takeover），开新槽并记住映射，后续同 index 续片路由到新槽；
+          // ③ index 缺失/非法：同 id（任意槽）= 续片并入该槽——上游可能每个续片都重复 id，
+          //    「带 id 就开新槽」会把一条调用拆成 N 条坏调用（audit-119 P2-1，1.0.11 自身回归）；
+          //    异 id = 新调用开槽；无 id = 并入最后槽。null/"" 被 Number 转成 0 的坑一并堵掉。
           const rawIndex = call?.index == null || call?.index === "" ? NaN : Number(call.index)
-          const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : (call?.id ? message.tool_calls.length : Math.max(0, message.tool_calls.length - 1))
+          let index
+          if (Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex <= 1024) {
+            let map = slotMaps.get(message)
+            if (!map) { map = new Map(); slotMaps.set(message, map) }
+            const mapped = map.get(rawIndex)
+            const existing = mapped !== undefined ? message.tool_calls[mapped] : message.tool_calls[rawIndex]
+            if (call?.id && existing?.id && existing.id !== String(call.id)) index = message.tool_calls.length
+            else index = mapped !== undefined ? mapped : rawIndex
+            map.set(rawIndex, index)
+          } else {
+            const byId = call?.id ? message.tool_calls.findIndex((c) => c?.id === String(call.id)) : -1
+            index = byId >= 0 ? byId : (call?.id ? message.tool_calls.length : Math.max(0, message.tool_calls.length - 1))
+          }
           const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
           if (call?.id) slot.id = String(call.id)
           if (call?.type) slot.type = String(call.type)

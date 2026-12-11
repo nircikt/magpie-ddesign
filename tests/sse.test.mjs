@@ -147,4 +147,60 @@ test("aggregateChat 工具调用 index 缺失/非数字：续片并入最后槽�
     assert.equal(calls.length, 2, `index=${badIndex} 有限但非法应开新槽保留`)
     assert.equal(calls[1].function.name, "f2")
   }
+  // 同 index 带不同新 id：新调用开新槽，不能覆盖 id + 拼 name 合成坏调用（第十轮）
+  const takeover = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "f2", arguments: "{}" } }] } }] },
+  ])
+  const tk = takeover.choices[0].message.tool_calls
+  assert.equal(tk.length, 2, "同 index 新 id 应开新槽")
+  assert.equal(tk[0].id, "a")
+  assert.equal(tk[0].function.name, "f1")
+  assert.equal(tk[1].id, "b")
+  assert.equal(tk[1].function.name, "f2")
+  // 同 id 全量重发帧仍 no-op
+  const resend = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "" } }] } }] },
+  ])
+  assert.equal(resend.choices[0].message.tool_calls.length, 1)
+  assert.equal(resend.choices[0].message.tool_calls[0].function.name, "f1")
+  // 带 id 的无 index 多帧续片：同 id 并入，不能每帧开新槽拆成 N 条坏调用（audit-119 P2-1）
+  const idCont = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "A", function: { name: "f", arguments: '{"a":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "A", function: { arguments: "1}" } }] } }] },
+  ])
+  const ic = idCont.choices[0].message.tool_calls
+  assert.equal(ic.length, 1, "同 id 续片必须并入")
+  assert.equal(ic[0].function.arguments, '{"a":1}')
+  // 交错无 index 续片：按 id 找回自己的槽（a、b、a 续片）
+  const inter = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "a", function: { name: "fa", arguments: '{"x":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "b", function: { name: "fb", arguments: '{"y":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "a", function: { arguments: "1}" } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "b", function: { arguments: "2}" } }] } }] },
+  ])
+  const it = inter.choices[0].message.tool_calls
+  assert.equal(it.length, 2)
+  assert.equal(it[0].function.arguments, '{"x":1}')
+  assert.equal(it[1].function.arguments, '{"y":2}')
+  // 超大 index：2^32-1 是数组属性会静默丢、1e8 会让压实遍历亿级槽——越界走兜底保留（audit-119 P3-1/P3-2）
+  for (const huge of [4294967295, 100000000]) {
+    const t0 = Date.now()
+    const kept = aggregateChat([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: huge, id: "a", function: { name: "f", arguments: "{}" } }] } }] },
+    ])
+    assert.ok(Date.now() - t0 < 1000, `index=${huge} 不得挂死`)
+    assert.equal(kept.choices[0].message.tool_calls.length, 1, `index=${huge} 调用必须保留`)
+  }
+  // takeover 后的续片路由：index=0 新 id 开新槽后，同 index 无 id 续片要进新槽（audit-119 P3-3）
+  const tkCont = aggregateChat([
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: '{"a":1}' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "b", function: { name: "f2", arguments: '{"b":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "2}" } }] } }] },
+  ])
+  const tc = tkCont.choices[0].message.tool_calls
+  assert.equal(tc.length, 2)
+  assert.equal(tc[0].function.arguments, '{"a":1}')
+  assert.equal(tc[1].function.arguments, '{"b":2}')
 })
