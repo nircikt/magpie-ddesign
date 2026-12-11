@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.0.23 — 2026-12-12
+
+第二十一轮收尾：把上一版「留档未修」的协议边缘与外观项全部修掉，不再留尾巴。audit-145 的 P3-4/5/6/7/8/9 六项逐一复现 + 修复 + 回归 + 变异验证。
+
+- **修 P3-4（单独 CR 行结束符整段内容静默丢失）**：SSE 规范允许单独 CR 作行结束符；旧版 parseSse 用 `split(/\r?\n/)`、filterSseStream 用 `indexOf("\n")`，无 \n 时整段滞留 buffer，CR-only 流输出空串、内容全丢。**修法**：parseSse 先 `replace(/\r\n?/g,"\n")` 再分行；filterSseStream 归一 CRLF/单独 CR 为 \n，末尾悬空 \r 留到下一块（防 CRLF 跨块被拆成两个换行）。
+- **修 P3-5（缺空行分隔时 last-event-name-wins 把 meta 数据粘进内容事件）**：上游畸形（meta 与 content 间缺空行）时整块成一个事件、事件名取最后的 content，meta 的 traceId 与真内容粘成多 data 行→宿主 JSON.parse 失败→真内容一起丢。**修法**：新事件名到达且上一事件已命名时先按当前名冲刷上一事件；data-first（名未知）时不提前冲刷，数据归属即将到来的事件名（与 P3-1 兼容）。
+- **修 P3-6（EVENT:/前导空白事件名不识别→meta 泄漏）**：旧版 `startsWith("event:")` 大小写敏感、不 trim 前导空白。**修法**：`replace(/^\s+/,"")` + `/^event:/i` 宽容识别，大写/前导空白的 meta 也正确丢弃。
+- **修 P3-7（保留事件的 event: 行被剥掉）**：旧版只记事件名不输出，宿主若依赖 `event:error` 判别则只见普通 data 帧。**修法**：非忽略事件保留 event: 行输出，宿主可判别 error 等事件类型。
+- **修 P3-8（stream:true 上游异常回裸 JSON→假 SSE 透传）**：上游仅在 stream:false 回裸 JSON，但 stream:true 下若异常回裸 JSON（SSE content-type），peek 判有内容后原样透传→宿主 SSE 解析得 0 事件。**修法**：sawContent 且 acc 无任何 data: 行时，复用 sseFromPayload 聚合成规范 SSE（与非流式同口径），cancel reader 防泄漏。
+- **修 P3-9（planOf 无团队信息时编造「团队版」）**：teamId 与 user 全缺时旧版兜底「团队版」，个人版账号在读接口全挂时误标。**修法**：无 teamName 且无 teamId 时显示「未知」（V3 描述性兜底，不编造）。
+- **变异验证**：六项逐一回退（CR 归一/boundary 冲刷/宽容识别/保留事件名/裸 JSON 包装/planOf 兜底）→ 对应用例各 fail=1，恢复均 175/175。
+- **回归**：`node --test` **175 通过 / 0 失败**（169→175，新增 CR-only、缺空行分隔、宽容识别+保留事件名、CRLF 跨块、裸 JSON 假流、planOf 兜底共 6 例）；`node scripts/check.mjs` **70 / 0**。无乱码。
+
 ## 1.0.22 — 2026-12-12
 
 第二十一轮全面自检：audit-145 独立基线审计 + 主会话复现，修复四组问题。

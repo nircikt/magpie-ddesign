@@ -171,7 +171,7 @@ src/fetch-impl.mjs       宿主注入 fetch 的实例级出口
 src/credential.mjs       登录态解析、账号 id
 src/hooks.mjs            provider 与模型注册
 scripts/check.mjs        交付自检（契约 / 行为 / 卫生，70 项断言）
-tests/                   169 个用例：契约、任务、媒体、登录、行为层（含全角 NFKC、首帧去重、O4 null 守卫、空串默认、流式空回复/错误优先、402 欠费、webm 识别、SSE 事件缓冲）
+tests/                   175 个用例：契约、任务、媒体、登录、行为层（含全角 NFKC、首帧去重、O4 null 守卫、空串默认、流式空回复/错误优先、402 欠费、webm 识别、SSE 事件缓冲）
 ```
 
 ## License

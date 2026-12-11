@@ -76,6 +76,53 @@ test("filterSseStream data 先于 event 的 meta 整体丢弃，不粘连下一�
   assert.match(text, /data: \{"choices"[^\n]*\n\n/, "内容事件须独立成事件（有空行分隔），不与 meta 粘连")
 })
 
+test("filterSseStream/parseSse 兼容单独 CR 行结束符（audit-145 P3-4）", async () => {
+  const enc = new TextEncoder()
+  const input = 'event:meta\rdata: {"t":1}\r\rdata: {"a":1}\r\r'
+  const stream = new ReadableStream({ start(c) { c.enqueue(enc.encode(input)); c.close() } })
+  const text = await new Response(filterSseStream(stream)).text()
+  assert.equal(text.includes('"t"'), false, "CR-only 的 meta 须丢弃")
+  assert.equal(text.includes('"a"'), true, "CR-only 的内容须保留，不得整段静默丢失")
+  assert.deepEqual(parseSse(input), [{ t: 1 }, { a: 1 }], "parseSse 认单独 CR：两个 data 事件都解析出来（parseSse 不按事件名过滤，meta 过滤在 filterSseStream）")
+})
+
+test("filterSseStream 缺空行分隔时新事件名先冲刷上一事件，meta 不粘进内容（audit-145 P3-5）", async () => {
+  const enc = new TextEncoder()
+  const input = 'event:meta\ndata: {"t":1}\nevent:content\ndata: {"a":1}\n\n'
+  const stream = new ReadableStream({ start(c) { c.enqueue(enc.encode(input)); c.close() } })
+  const text = await new Response(filterSseStream(stream)).text()
+  assert.equal(text.includes('"t"'), false, "meta 数据不得粘进内容事件")
+  assert.match(text, /data: \{"a":1\}\n\n/, "内容须独立成事件")
+})
+
+test("filterSseStream 宽容识别 EVENT:/前导空白事件名，并保留非忽略事件名（audit-145 P3-6/7）", async () => {
+  const enc = new TextEncoder()
+  const run = async (input) => {
+    const stream = new ReadableStream({ start(c) { c.enqueue(enc.encode(input)); c.close() } })
+    return new Response(filterSseStream(stream)).text()
+  }
+  const upper = await run('EVENT:meta\ndata: {"t":1}\n\ndata: {"a":1}\n\n')
+  assert.equal(upper.includes('"t"'), false, "大写 EVENT:meta 须识别并丢弃")
+  const spaced = await run(' event:meta\ndata: {"t":1}\n\ndata: {"a":1}\n\n')
+  assert.equal(spaced.includes('"t"'), false, "前导空白 event:meta 须识别并丢弃")
+  const err = await run('event:error\ndata: {"error":"x"}\n\n')
+  assert.match(err, /event:error/, "非忽略事件名须保留，宿主可判别 error 事件")
+  assert.match(err, /"error":"x"/, "错误 data 须保留")
+})
+
+test("filterSseStream CRLF 跨 chunk 不拆成两个换行（audit-145 P3-4 回归）", async () => {
+  const enc = new TextEncoder()
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode('data: {"a":1}\r'))
+      c.enqueue(enc.encode('\n\r\n'))
+      c.close()
+    },
+  })
+  const text = await new Response(filterSseStream(stream)).text()
+  assert.match(text, /data: \{"a":1\}\n\n/, "跨块 CRLF 须当一个行结束符，内容完整")
+})
+
 test("aggregateChat 乱序/缺 index 的 tool_calls 分片压实成稠密数组，不出 [null,…]", () => {
   const out = aggregateChat([
     { choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: "t2", function: { name: "f2", arguments: "{}" } }] } }] },

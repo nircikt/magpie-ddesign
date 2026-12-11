@@ -614,6 +614,22 @@ test("流式错误帧+内容帧同块：错误优先于内容，不给 200 假�
   }
 })
 
+test("stream:true 上游异常回裸 JSON（SSE content-type）须包成规范 SSE，不给假流（audit-145 P3-8）", async () => {
+  const plugin = await DDesignPlugin()
+  const bare = JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "你好" } }], model: "qwen3.8-flash" })
+  const stub = stubUpstream(() => sseResponse(bare))
+  try {
+    const response = await ask(await plugin.auth.loader(getAuth), { stream: true })
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    assert.match(text, /^data:/m, "裸 JSON 须包成 SSE data 帧，宿主才能解析")
+    assert.match(text, /你好/, "内容须保留")
+    assert.match(text, /\[DONE\]/, "须有终止帧")
+  } finally {
+    stub.restore()
+  }
+})
+
 test("带空格首帧去重：refImageMax=0 的 I2V 模型不把合法首帧算成额外参考而假 400（audit-133 P2-2）", async () => {
   const plugin = await DDesignPlugin()
   const stub = stubMediaUpload()

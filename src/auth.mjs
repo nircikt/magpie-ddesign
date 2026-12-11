@@ -98,7 +98,10 @@ export function methodsHook(fetcher = null) {
 function planOf(teamId, user) {
   const team = String(teamId || user?.teamId || "")
   if (team === "DUIYOU") return "个人版"
-  return String(user?.teamName || team || "团队版")
+  if (user?.teamName) return String(user.teamName)
+  if (team) return team
+  // 无任何团队信息时不编造「团队版」（V3 描述性兜底，audit-145 P3-9）
+  return "未知"
 }
 
 const USAGE_OK_TTL_MS = 60_000
@@ -720,6 +723,12 @@ export function loaderHook(fetcher = null) {
           if (!sawContent) {
             await reader.cancel().catch(() => {})
             return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+          }
+          // 上游异常：stream:true 却回裸 JSON（无任何 data: 行）。按 SSE 透传宿主会解析出 0 事件，
+          // 这里聚合成规范 SSE（与非流式同口径），别给假流（audit-145 P3-8）。
+          if (!/(^|\n)[ \t]*data:/i.test(acc)) {
+            await reader.cancel().catch(() => {})
+            return sseFromPayload(readChatPayload(acc), requestedModel || parsedBody?.model)
           }
           return new Response(filterSseStream(replayStream(buffered, reader, streamDone)), {
             status: 200,

@@ -24,7 +24,7 @@ export function parseSse(text) {
     const parsed = safeJson(payload)
     if (parsed) events.push(parsed)
   }
-  for (const raw of String(text ?? "").split(/\r?\n/)) {
+  for (const raw of String(text ?? "").replace(/\r\n?/g, "\n").split("\n")) {
     if (raw === "") { flush(); continue }
     if (raw.startsWith(":")) continue
     if (raw.startsWith("data:")) data.push(raw.slice(5).trim())
@@ -171,7 +171,8 @@ const IGNORED_EVENTS = new Set(["meta", "ping", "heartbeat", "keep-alive", "keep
 
 /** 过滤 SSE 流里没有正文的事件（meta/ping），其余原样交给宿主。
  *  按完整事件（空行分隔）缓冲后再决定保留/丢弃：SSE 允许 data: 先于 event:，
- *  逐行即时输出会在识别 meta 前漏出 data、又因 skipping 吞掉事件分隔符致粘连（audit-143 P3-1）。 */
+ *  逐行即时输出会在识别 meta 前漏出 data、又因 skipping 吞掉事件分隔符致粘连（audit-143 P3-1）。
+ *  行结束符兼容 CRLF 与单独 CR；缺空行分隔时新事件名到达先冲刷上一事件；保留事件名（audit-145 P3-4/5/6/7）。 */
 export function filterSseStream(body) {
   if (!body) return body
   const decoder = new TextDecoder()
@@ -179,33 +180,49 @@ export function filterSseStream(body) {
   let buffer = ""
   let eventLines = []
   let eventName = ""
+  let eventLine = ""
   const flushEvent = (controller) => {
     if (eventLines.length && !IGNORED_EVENTS.has(eventName.trim().toLowerCase())) {
-      controller.enqueue(encoder.encode(eventLines.join("\n") + "\n\n"))
+      const head = eventLine ? eventLine + "\n" : ""
+      controller.enqueue(encoder.encode(head + eventLines.join("\n") + "\n\n"))
     }
     eventLines = []
     eventName = ""
+    eventLine = ""
   }
-  const takeLine = (trimmed) => {
-    // event: 行只记录事件名、不输出（与旧版一致）；data/注释行入事件缓冲
-    if (trimmed.startsWith("event:")) { eventName = trimmed.slice(6); return }
+  const takeLine = (trimmed, controller) => {
+    const field = trimmed.replace(/^\s+/, "")
+    if (/^event:/i.test(field)) {
+      // 上游缺空行分隔时新事件名到达：先按当前名冲刷上一事件，防 meta 数据粘进内容事件（audit-145 P3-5）。
+      // 仅当上一事件已命名才冲刷；data-first（名未知）时数据归属即将到来的事件名，不能提前漏出（audit-143 P3-1）。
+      if (eventLines.length && eventName) flushEvent(controller)
+      eventName = field.slice(6)
+      eventLine = trimmed
+      return
+    }
     eventLines.push(trimmed)
   }
   return body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
       buffer += decoder.decode(chunk, { stream: true })
+      // 行结束符归一：CRLF / 单独 CR 都当 \n（SSE 规范允许单独 CR）（audit-145 P3-4）
+      buffer = buffer.replace(/\r\n/g, "\n")
+      // 末尾悬空 \r 留到下一块：CRLF 跨块时不能拆成两个换行
+      let holdCR = false
+      if (buffer.endsWith("\r")) { holdCR = true; buffer = buffer.slice(0, -1) }
+      buffer = buffer.replace(/\r/g, "\n")
       let index
       while ((index = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, index + 1)
+        const line = buffer.slice(0, index)
         buffer = buffer.slice(index + 1)
-        const trimmed = line.replace(/\r?\n$/, "")
-        if (trimmed === "") { flushEvent(controller); continue }
-        takeLine(trimmed)
+        if (line === "") { flushEvent(controller); continue }
+        takeLine(line, controller)
       }
+      if (holdCR) buffer += "\r"
     },
     flush(controller) {
-      const tail = buffer.replace(/\r?\n$/, "")
-      if (tail) takeLine(tail)
+      const tail = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "")
+      if (tail) takeLine(tail, controller)
       buffer = ""
       flushEvent(controller)
     },

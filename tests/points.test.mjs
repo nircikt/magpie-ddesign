@@ -276,3 +276,18 @@ test("claimTask/normalizeTask/readRecords 同口径 O4：bool/数组不得伪装
   const rec = await readRecords({ cookie: "sid=rec-count", csrf: "c", fetcher: async () => usageResponse({ success: true, data: { list: [{ count: true }, { count: "12" }, { count: 7 }] } }) })
   assert.deepEqual(rec.map((r) => r.count), [0, 12, 7], "流水 count 同口径：bool→0、数字串/数字正常")
 })
+
+test("planOf 无团队信息时显示未知，不编造团队版（audit-145 P3-9）", async () => {
+  const mk = (point, userBody) => async (url) => {
+    const t = String(url)
+    if (t.includes("getPoint")) return usageResponse({ success: true, data: point })
+    if (t.includes("getUser")) return usageResponse(userBody)
+    return usageResponse({ success: true, data: null })
+  }
+  const unknown = await usageHook(mk({ amount: 5, teamId: "" }, { success: false, message: "x" }))(async () => ({ metadata: { cookie: "sid=plan-unknown", csrf: "c" } }))
+  assert.equal(unknown.plan, "未知", "teamId 空且 user 读失败时不得编造团队版")
+  const personal = await usageHook(mk({ amount: 5, teamId: "DUIYOU" }, { success: false, message: "x" }))(async () => ({ metadata: { cookie: "sid=plan-personal", csrf: "c" } }))
+  assert.equal(personal.plan, "个人版")
+  const named = await usageHook(mk({ amount: 5, teamId: "T1" }, { success: true, data: { userId: "u1", teamName: "甲团队" } }))(async () => ({ metadata: { cookie: "sid=plan-named", csrf: "c" } }))
+  assert.equal(named.plan, "甲团队", "有 teamName 时优先用")
+})
