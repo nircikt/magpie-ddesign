@@ -126,5 +126,25 @@ test("aggregateChat 工具调用 index 缺失/非数字：续片并入最后槽�
     { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t0", function: { name: "f", arguments: "{}" } }] } }] },
     { choices: [{ index: 0, delta: { tool_calls: [{ index: "abc", function: { arguments: "" } }] } }] },
   ])
-  assert.equal(bad.choices[0].message.tool_calls.length, 1, "非数字 index 并入最后槽而非被静默丢弃")
+  assert.equal(bad.choices[0].message.tool_calls.length, 1, "非数字 index 无 id 并入最后槽而非被静默丢弃")
+  // null/"" 被 Number 转成 0：带 id 的新调用不能并进槽 0（audit-117 P3-2）
+  for (const badIndex of [null, ""]) {
+    const two = aggregateChat([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "{}" } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: badIndex, id: "b", function: { name: "f2", arguments: "{}" } }] } }] },
+    ])
+    const calls2 = two.choices[0].message.tool_calls
+    assert.equal(calls2.length, 2, `index=${JSON.stringify(badIndex)} 带 id 应开新槽`)
+    assert.equal(calls2[1].function.name, "f2")
+  }
+  // -1 / 1.5 是有限数但当槽位用是数组属性，压实会整条静默丢失——保调用不丢（audit-117 P3-1）
+  for (const badIndex of [-1, 1.5]) {
+    const kept = aggregateChat([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f1", arguments: "{}" } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: badIndex, id: "b", function: { name: "f2", arguments: "{}" } }] } }] },
+    ])
+    const calls = kept.choices[0].message.tool_calls
+    assert.equal(calls.length, 2, `index=${badIndex} 有限但非法应开新槽保留`)
+    assert.equal(calls[1].function.name, "f2")
+  }
 })

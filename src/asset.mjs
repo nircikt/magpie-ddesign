@@ -36,6 +36,7 @@ export function mimeOf(ext) {
     case "bmp": return "image/bmp"
     case "heic": return "image/heic"
     case "mp4": return "video/mp4"
+    case "m4v": return "video/mp4"
     case "mov": return "video/quicktime"
     case "webm": return "video/webm"
     default: return "application/octet-stream"
@@ -195,7 +196,8 @@ function assertNotTruncated(bytes) {
       off += 12 + len
     }
     if (!found) throw new DesignError("参考素材的 base64 不完整或损坏", { code: "EMPTY_MEDIA" })
-  } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    // 门槛放宽到只认 SOI：2 字节 FFD8 / FFD8+非FF 是最极端截断，也要拦（audit-117 P3-3）
     // 走主标记链并跳过 APPn/COM 段载荷：EXIF 缩略图自带 SOS/EOI，lastIndexOf 会把缩略图标记
     // 当主图的——主图在主 SOS 前截断时假阴放行（第八轮自检复现）。
     // SOS 之后是熵编码数据，FF 必被字节填充，FFD9 只可能是真 EOI；MP4 trailer 在 EOI 之后不影响。
@@ -207,8 +209,10 @@ function assertNotTruncated(bytes) {
       const marker = bytes[off + 1]
       if (marker === 0xd9) { eoi = off; break }
       if (marker === 0xda) { sos = off; break }
-      // 无长度字段的独立标记：填充 FF、TEM、RSTn
-      if (marker === 0x00 || marker === 0xff || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue }
+      // 填充字节 FF 只跳 1 格重新对齐（奇数个连续 FF 后跟真标记时，跳 2 格会把标记当段长解析）；
+      // TEM/RSTn 是真独立标记，跳 2 格
+      if (marker === 0xff) { off += 1; continue }
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue }
       if (off + 4 > bytes.length) break
       off += 2 + bytes.readUInt16BE(off + 2)
     }

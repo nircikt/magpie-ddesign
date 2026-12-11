@@ -76,9 +76,11 @@ export function aggregateChat(chunks, { model } = {}) {
       if (Array.isArray(delta.tool_calls)) {
         message.tool_calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
         for (const call of delta.tool_calls) {
-          // index 缺失/非数字时并入最后一个已有槽：续片落新槽会把单个调用拆成两条坏调用（audit-115 P3-2）
-          const rawIndex = Number(call?.index)
-          const index = Number.isFinite(rawIndex) ? rawIndex : Math.max(0, message.tool_calls.length - 1)
+          // index 缺失/非法（null/""/负数/非整数）时：带 id 的是新调用（开新槽），不带 id 的是续片（并入最后槽）——
+          // 续片落新槽会把单调用拆成两条坏调用，null/"" 被 Number 转成 0 又会把新调用并进槽 0，
+          // -1/1.5 当槽位用则是数组属性、压实时整条静默丢失（audit-115 P3-2 + audit-117 P3-1/P3-2）
+          const rawIndex = call?.index == null || call?.index === "" ? NaN : Number(call.index)
+          const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : (call?.id ? message.tool_calls.length : Math.max(0, message.tool_calls.length - 1))
           const slot = message.tool_calls[index] ?? { id: "", type: "function", function: { name: "", arguments: "" } }
           if (call?.id) slot.id = String(call.id)
           if (call?.type) slot.type = String(call.type)

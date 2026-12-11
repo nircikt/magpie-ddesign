@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.0.11 — 2026-12-11
+
+第九轮全面自检（独立子代理 audit-117 活代码审计 + 主会话复核 + stdin 探针复现）。重点抓第八轮修复自身引入的回归：命中 1 处 P2 回归 + 4 处 P3，全部先复现再修。
+
+- **修 P2 回归（1.0.10 引入）：JPEG 标记链把填充字节当独立标记跳 2 格，奇数个 FF 填充误拒完整图**。audit-117 对照探针（提交版 vs 磁盘版，构造 SOI+n×FF+DQT+DHT+SOS+熵+EOI）：提交版 fill n=1/3/5 全 REJECT（EMPTY_MEDIA），1.0.9 lastIndexOf 对照全 ACCEPT。现在填充 FF 只跳 1 格重新对齐：1–4 个 FF 全放行、填充+截断仍拒。
+- **修 P3：tool_calls 有限但非法 index（-1/1.5）被静默整条丢弃**。它们当槽位用是数组属性，`filter(Boolean)` 压实后整条调用消失（null/"" 转成 0 又会把带 id 的新调用并进槽 0）。现在合法槽位只认非负整数，其余按「带 id 开新槽 / 无 id 并入最后槽」启发式保留调用。矩阵：null/"" 双调用 ["f1","f2"]、-1/1.5 保留两条、无 id 续片仍正确合并、非数字无 id 并入最后槽。
+- **修 P3：超短 JPEG 绕过截断检查**。2 字节纯 FFD8、FFD8+非FF 不进 JPEG 分支直接放行。门槛放宽到只认 SOI，进游走后自然因找不到 EOI 拒。
+- **修 P3：.m4v 参考视频上传 MIME 落 octet-stream**。extOf/assertMediaName 都接受 m4v 但 mimeOf 没有分支。补 `m4v→video/mp4`（同为 ISO BMFF 容器）。
+- **留档（固有歧义）**：无 id 无 index 的第二调用首片并入第一调用（与工具名旧片重发同源，无信号可区分）。
+- **核验干净（audit-117 逐文件）**：specOf 剥后缀全表 41 条×5 形态×3 检查共 **615 项 round-trip 0 误判**；表内无任何 id 以「免费N次」结尾（误剥风险 0）；PNG chunk 链 len=0/1 不死循环、APP 谎报超大、COM 内假 FFDA/FFD9、嵌套 SOI 全部判定正确；ossPut guard/sseFromPayload n>1/WS fail close/DDESIGN_DEBUG/二进制去重/AVIF sniff 存活未受波及；http/points/models/browser-login/hooks/契约形状逐项干净。
+- **回归**：`node --test` **141 通过 / 0 失败**（奇数填充/超短 JPEG/null/""/-1/1.5 index/m4v MIME 断言并入既有用例）；`node scripts/check.mjs` 70 / 0。
+
 ## 1.0.10 — 2026-12-11
 
 第八轮全面自检（独立子代理 audit-115 活代码审计 + 主会话复核 + stdin 探针复现）。重点抓第七轮修复自身引入的回归：命中 2 处 P2 + 1 处 P3，全部先复现再修。

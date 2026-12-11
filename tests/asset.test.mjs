@@ -46,6 +46,8 @@ test("extOf/mimeOf 覆盖图片与视频", () => {
   assert.equal(extOf("x.mp4"), "mp4")
   assert.equal(mimeOf("webp"), "image/webp")
   assert.equal(mimeOf("mov"), "video/quicktime")
+  // .m4v 也是接受的参考视频：MIME 不能落 octet-stream（audit-117 P3-4）
+  assert.equal(mimeOf("m4v"), "video/mp4")
 })
 
 test("assertMediaName 拒绝非图片/视频", () => {
@@ -201,6 +203,14 @@ test("JPEG/PNG 尾部填充不误拒，截断仍拒（第七轮 + audit-111 P3-2
   const preSosTruncated = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from([0xff, 0xe1]), app1SosLen, thumbWithSos])
   await assert.rejects(via("image/jpeg", preSosTruncated), /不完整或损坏/, "缩略图 SOS 不算主图扫描起点")
   assert.ok((await via("image/jpeg", Buffer.concat([preSosTruncated, sos, Buffer.alloc(40, 7), Buffer.from([0xff, 0xd9])]))).bytes.length > 0, "补全主图后放行")
+  // 标记前的填充字节 FF：奇数/偶数个连续 FF 都要重新对齐，不能把真标记当段长解析（第九轮）
+  for (const fill of [Buffer.from([0xff, 0xff]), Buffer.from([0xff, 0xff, 0xff])]) {
+    const filled = Buffer.concat([Buffer.from([0xff, 0xd8]), fill, sos, Buffer.alloc(10, 1), Buffer.from([0xff, 0xd9])])
+    assert.ok((await via("image/jpeg", filled)).bytes.length > 0, `填充 ${fill.length} 字节后放行`)
+  }
+  // 超短 JPEG 也拦：2 字节纯 SOI / SOI+非FF 是最极端截断（audit-117 P3-3）
+  await assert.rejects(via("image/jpeg", Buffer.from([0xff, 0xd8])), /不完整或损坏/)
+  await assert.rejects(via("image/jpeg", Buffer.from([0xff, 0xd8, 0x00])), /不完整或损坏/)
 })
 
 test("sniffExt 认得 AVIF：不当 mp4 上传，走明确拒（audit-111 P3-4）", () => {
