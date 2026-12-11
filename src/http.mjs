@@ -239,11 +239,13 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (code === "TIMEOUT" || code === "NETWORK") {
     status = 503
     type = "upstream_unavailable"
-  } else if (MODEL_CODES.has(code)) {
+  } else if (MODEL_CODES.has(code) && raw !== 403) {
     status = 404
     type = "model_not_found"
-  } else {
+  } else if (raw !== 403) {
     // 字符串码 "400"/"403"/"429" 与数字码走同一张表；否则同一错误在不同路径语义不一致。
+    // 上游显式 403（权限/VIP）优先于模型码的 404 映射：NO_PERMISSION+403 应报 permission_error
+    // 而非 model_not_found，免得 agent 误判成模型名打错（audit-127 P3-1）。raw 缺省时仍按码表归 404。
     const byCode = statusOfCode(code)
     if (byCode === 429) {
       status = 429

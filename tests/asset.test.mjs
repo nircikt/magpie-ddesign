@@ -137,11 +137,21 @@ test("data URL 带参数（charset 等）也认得（audit-109 P3-4）", async (
 })
 
 test("ossPut 连接建立阶段挂死也按超时兜住（audit-109 P3-5）", async () => {
-  // 10.255.255.1 不可路由：TCP 连接永远建不起来，request.setTimeout 的 idle 语义管不到
-  const started = Date.now()
-  const error = await ossPut("https://10.255.255.1/x", {}, Buffer.from("x"), { timeoutMs: 400 }).catch((e) => e)
-  assert.equal(error.code, "TIMEOUT")
-  assert.ok(Date.now() - started < 3000, `外层计时器必须及时触发，实际 ${Date.now() - started}ms`)
+  // 用本地 TCP 服务确定性地模拟「连接阶段挂死」：接受 TCP 但永不吐 TLS ServerHello，
+  // secureConnect 永不触发，外层 guard 必须在 timeoutMs 兜住报 TIMEOUT。
+  // 不再依赖公网不可路由 IP（10.255.255.1 的行为随主机网络栈/防火墙变化：有时静默丢包→TIMEOUT，
+  // 有时主动断连→NETWORK，两者都是正确分类，但会让单测随环境红绿，第十三轮自检复现）。
+  const server = net.createServer((sock) => { sock.on("error", () => {}) })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const port = server.address().port
+  try {
+    const started = Date.now()
+    const error = await ossPut(`https://127.0.0.1:${port}/x`, {}, Buffer.from("x"), { timeoutMs: 300 }).catch((e) => e)
+    assert.equal(error.code, "TIMEOUT")
+    assert.ok(Date.now() - started < 3000, `外层计时器必须及时触发，实际 ${Date.now() - started}ms`)
+  } finally {
+    server.close()
+  }
 })
 
 test("pickRatio 在允许值里选最接近的比例", () => {

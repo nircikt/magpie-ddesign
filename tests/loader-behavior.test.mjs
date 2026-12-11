@@ -652,6 +652,11 @@ test("refSourcesOf 跨字段去重：同一张图双写 image+image_url 只算�
   assert.deepEqual(junk.images, ["https://cdn.example.com/a.png"], "垃圾元素不得计数")
   const junkVideo = refSourcesOf({ reference_videos: ["https://cdn.example.com/v.mp4", "", null] })
   assert.deepEqual(junkVideo.videos, ["https://cdn.example.com/v.mp4"])
+  // {url:null}/{url:""}/{url:非字符串}/无 url 对象不得穿透计数（audit-127 P2-1）
+  const objJunk = refSourcesOf({ image: [{ url: null }, { url: "" }, { url: 123 }, { foo: 1 }, null, "", "https://cdn.example.com/a.png"] })
+  assert.deepEqual(objJunk.images, ["https://cdn.example.com/a.png"], "畸形对象必须归一为 null 后过滤")
+  const objOk = refSourcesOf({ image: [{ url: "https://cdn.example.com/a.png" }, "https://cdn.example.com/a.png"] })
+  assert.deepEqual(objOk.images, ["https://cdn.example.com/a.png"], "{url} 与字符串同 URL 仍去重")
 })
 
 test("parseMediaRequest：FormData 实例不覆盖 content-type，缺 boundary 不再静默吞成 {}（audit-123 P3-6）", async () => {

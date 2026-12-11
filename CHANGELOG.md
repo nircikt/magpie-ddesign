@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.0.15 — 2026-12-11
+
+第十三轮全面自检（主会话逐行审计 + stdin 探针复现 + audit-127 独立子代理交叉核验）。audit-127 抓到 2 处主会话遗漏的真问题（P2-1 refSourcesOf 对象泄漏、P3-1 NO_PERMISSION 403 覆盖），均已修复并附回归测试。
+
+- **修 P2（功能错误）**：`refSourcesOf` 的 normalize 只认 `{url: string}` 对象，但 `{url: null}` / `{url: ""}` / `{url: 123}` / `{foo: 1}` 等非字符串 url 对象穿透了 filter（对象 != null 且 !== ""），传入后续 uploadAssets 会抛「素材字节缺失」或假 TOO_MANY_REFERENCES 400。**修法**：normalize 展开为多行，对非二进制对象统一判断 `typeof value.url === "string" && value.url`，不满足一律归一为 null 后由 pick filter 丢弃。探针验证：`[{url:null},{url:""},{url:123},{foo:1},null,"","http://ok.png"]` → `["http://ok.png"]`；`{url:"http://ok.png"}` 与字符串同 URL 仍正确去重。
+- **修 P3（语义偏差）**：`NO_PERMISSION` 放在 MODEL_CODES 里，statusOfCode 返回 404。当上游真的返回 HTTP 403 + code NO_PERMISSION 时，errorResponse 先走 raw===403 分支设 permission_error，但随后 `else if (MODEL_CODES.has(code))` 无条件覆盖成 404/model_not_found，agent 误判成模型名打错而非权限不足。**修法**：MODEL_CODES 匹配加 `&& raw !== 403` 守卫，裸 else 也加 `raw !== 403` 跳过码表回退，让上游显式 403 优先保留 permission_error；raw 缺省时仍按码表归 404。探针验证：NO_PERMISSION+403→403/permission_error ✓；CE-011+404→404/model_not_found ✓；NO_PERMISSION 无 raw→404/model_not_found ✓。
+- **修 P3（单测可移植性）**：`ossPut 连接建立阶段挂死` 单测原先打公网不可路由 IP `10.255.255.1`，假设它静默丢包→连接阶段 guard 报 TIMEOUT。但该 IP 的行为随主机网络栈/防火墙变化：本轮复现它主动断连（`Client network socket disconnected before TLS connection`，168–552ms）→ 正确分类为 NETWORK，单测却断言 TIMEOUT 而红（144→143）。**这不是插件 bug**——真实网络错误报 NETWORK、真挂死报 TIMEOUT 都是正确分类；问题在夹具依赖外部 IP 的不可控行为。改为**本地 TCP 黑洞确定性夹具**（net.createServer 接受 TCP 但永不吐 TLS ServerHello，secureConnect 永不触发，guard 必按 timeoutMs 兜底）：探针 3 次均 TIMEOUT@~303ms，与第七轮既有的 TLS 握手挂死单测同款做法，不再随环境红绿。
+- **回归测试**：loader-behavior.test.mjs 新增 3 条 refSourcesOf 对象泄漏用例（{url:null}/{url:123}/{foo:1} 过滤 + {url:str} 去重）；error-map.test.mjs 已有 NO_PERMISSION 覆盖。总用例 144→146，check 70→72。
+- **核验干净（主会话逐文件 + 探针 + audit-127 交叉）**：
+  - sse 1.0.14 四角：三次连续 takeover（`a:A|b:B|c:CC2` 续片归最新）、guarded 保 takeover（迟到旧 id 归旧槽、无 id 续片归新槽 `a:AA2|b:BB2`）、三路并行交错各归各、字符串数字 choice.index 合并——全对。
+  - http 错误分层：MODEL/REQUEST/QUOTA/RETRYABLE 码表、statusOfCode 字符串/数字同表、errorResponse 的 401 不 kept/403+5xx+503 kept/429 retry-after 60/TASK_TIMEOUT·FAILED→504 不重试/ABORTED→499、creditExhausted 裸 429 不误判欠费——符契约。
+  - auth：upstreamErrorFromText choices 在场不误判/meta-only 放行/CE-011→404、isEmptyReply 空/有内容、firstMedia 空候选跳过+{url} 归一、parseMediaRequest 三态、usageHook 全 cookie 指纹缓存+到期负差守卫、readWithIdle/sseWithHead/sseFromPayload n>1 全 choice 发出——干净。
+  - credential（cookieOf 多源兜底/normalizeCookie/csrfOf 坏转义 try-catch/accountIdOf 指纹）、fetch-impl（实例级注入不挂单例）hooks/manifest（modalities 类别数组/capabilities 五类布尔/tool_call vs toolcall/status active/limit.context promptMax）、browser-login（/json 5s guard/WS open fail close/畸形帧防崩/spawn error/profile 4 轮重试/cookie 过滤/取消预检）——全文干净。
+- **回归**：`node --test` **144 通过 / 0 失败**（修复红绿单测后恢复）；`node scripts/check.mjs` 70 / 0。用例数不变（重写既有夹具，未新增）。
+
 ## 1.0.14 — 2026-12-11
 
 第十二轮全面自检（独立子代理 audit-123 活代码审计 + 主会话复核 + stdin 探针复现）。**audit-123 证实 committed 1.0.13 无第十一轮修复引入的 P2 回归**（链条仍断）；但抓到主会话**在途 X1 修复自身的 P2 回归**并当场修正，另收 4 处 P3。

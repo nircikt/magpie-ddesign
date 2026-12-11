@@ -186,7 +186,14 @@ function mediaResult(works, extra = {}) {
  *  {url} 对象统一归一化成 URL 字符串：firstMedia 取首帧时归一化成字符串，
  *  若参考列表里还是原始对象，filter 去重会比不相等，首帧图被重复当成额外参考。 */
 export function refSourcesOf(body) {
-  const normalize = (value) => (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value) && typeof value.url === "string" ? value.url : value)
+  const normalize = (value) => {
+    // 非二进制对象：只认非空字符串 url，{url:null}/{url:""}/{url:123}/{foo:1} 一律归一为 null，
+    // 交给 pick 的 filter 丢掉——否则畸形对象穿透计数引发假 TOO_MANY_REFERENCES 或上传崩溃（audit-127 P2-1）
+    if (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value)) {
+      return typeof value.url === "string" && value.url ? value.url : null
+    }
+    return value
+  }
   const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize).filter((item) => item != null && item !== "")
   // 跨字段去重保序：OpenAI 风格客户端常把同一张图同时放 image 与 image_url，
   // 不去重的话上限 1 的模型假 400，上限内也重复上传两份素材（audit-109 P2-3）
