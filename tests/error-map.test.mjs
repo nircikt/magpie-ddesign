@@ -66,6 +66,35 @@ test("字符串业务码与数字状态码都按同一张表映射", async () =>
   assert.equal((await bodyOf(forbidden)).error.type, "permission_error")
 })
 
+test("NO_PERMISSION + 上游显式 403 保留 permission_error，不被模型码覆盖成 404（audit-127 P3-1 回归）", async () => {
+  const forbidden = errorResponse(new DesignError("这个模型要 VIP", { code: "NO_PERMISSION", status: 403 }))
+  assert.equal(forbidden.status, 403)
+  assert.equal((await forbidden.json()).error.type, "permission_error")
+  assert.equal(forbidden.headers.get("x-magpie-sign-in"), "kept")
+  // raw 缺省时仍按码表归 404 model_not_found（模型级，不当账号失败）
+  const noRaw = errorResponse(new DesignError("没权限", { code: "NO_PERMISSION" }))
+  assert.equal(noRaw.status, 404)
+  assert.equal((await noRaw.json()).error.type, "model_not_found")
+  // 登录失效优先于 403 守卫：SIGN_IN_REQUIRED + 403 仍报 401 authentication_error
+  const signIn = errorResponse(new DesignError("登录失效", { code: "SIGN_IN_REQUIRED", status: 403 }))
+  assert.equal(signIn.status, 401)
+  assert.equal((await signIn.json()).error.type, "authentication_error")
+})
+
+test("MODEL_CODES + 上游显式 429/5xx 保留厂商语义，不被盖成 404（audit-129 P3-2）", async () => {
+  const limited = errorResponse(new DesignError("限流", { code: "NO_PERMISSION", status: 429 }))
+  assert.equal(limited.status, 429)
+  assert.equal((await limited.json()).error.type, "rate_limit_error")
+  assert.equal(limited.headers.get("retry-after"), "60", "429 必须带 retry-after")
+  const crashed = errorResponse(new DesignError("站点故障", { code: "CE-011", status: 503 }))
+  assert.equal(crashed.status, 502)
+  assert.equal(crashed.headers.get("x-magpie-sign-in"), "kept", "5xx 必须标 kept")
+  // 无厂商状态时模型码仍归 404
+  const noRaw = errorResponse(new DesignError("模型不可用", { code: "CE-011" }))
+  assert.equal(noRaw.status, 404)
+  assert.equal((await noRaw.json()).error.type, "model_not_found")
+})
+
 test("其余上游故障 → 502", async () => {
   const response = errorResponse(new DesignError("站点崩了", { status: 500 }))
   assert.equal(response.status, 502)

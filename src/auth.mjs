@@ -187,14 +187,20 @@ function mediaResult(works, extra = {}) {
  *  若参考列表里还是原始对象，filter 去重会比不相等，首帧图被重复当成额外参考。 */
 export function refSourcesOf(body) {
   const normalize = (value) => {
-    // 非二进制对象：只认非空字符串 url，{url:null}/{url:""}/{url:123}/{foo:1} 一律归一为 null，
-    // 交给 pick 的 filter 丢掉——否则畸形对象穿透计数引发假 TOO_MANY_REFERENCES 或上传崩溃（audit-127 P2-1）
+    // 非二进制对象：只认 trim 后非空的字符串 url，{url:null}/{url:""}/{url:"   "}/{url:123}/{foo:1}
+    // 一律归一为 null 交给 pick filter 丢掉——否则畸形对象穿透计数引发假 TOO_MANY_REFERENCES 或上传崩溃
+    // （audit-127 P2-1）；空白 url 与 firstMedia 的 trim 跳过口径对齐（audit-129 P3-5）。
     if (value && typeof value === "object" && !(value instanceof Uint8Array) && !Buffer.isBuffer(value)) {
-      return typeof value.url === "string" && value.url ? value.url : null
+      const url = typeof value.url === "string" ? value.url.trim() : ""
+      return url || null
     }
-    return value
+    // 裸字符串也 trim：空白串归一为 null，URL/base64/data-URL 两端空格不影响去重键
+    return typeof value === "string" ? (value.trim() || null) : value
   }
-  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize).filter((item) => item != null && item !== "")
+  // 只放行合法形态：非空字符串（URL/base64/data-URL）与二进制（Buffer/Uint8Array）。
+  // 裸数字/布尔/NaN 等非对象垃圾也要挡掉——normalize 只归一对象，旧 filter(item!=null&&item!=="")
+  // 对 123/true 恒真，会穿透到 bytesOf/uploadAssets 崩溃或误传（audit-129 P3，P2-1 同类残留）
+  const pick = (value) => (Array.isArray(value) ? value : value == null || value === "" ? [] : [value]).map(normalize).filter((item) => (typeof item === "string" && item !== "") || Buffer.isBuffer(item) || item instanceof Uint8Array)
   // 跨字段去重保序：OpenAI 风格客户端常把同一张图同时放 image 与 image_url，
   // 不去重的话上限 1 的模型假 400，上限内也重复上传两份素材（audit-109 P2-3）
   const dedupe = (list) => {

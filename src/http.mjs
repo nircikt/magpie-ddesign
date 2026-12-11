@@ -212,6 +212,9 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   const message = String(design?.message ?? error?.message ?? fallbackMessage)
   let status = 502
   const raw = Number(design?.status)
+  // 上游显式 403/429/5xx 自带语义（权限/限流/站点故障），优先于模型码的 404 映射，
+  // 免得丢 retry-after（429）或 kept（5xx）；与十三轮 raw403 守卫同理（audit-129 P3-2）。
+  const vendorPriority = raw === 403 || raw === 429 || (raw >= 500 && raw < 600)
   // 上游 5xx 统一按网关故障 502 报；4xx 保留厂商状态码（429/400/403/404 都有明确语义）
   if (raw === 429 || (raw >= 400 && raw < 500)) status = raw
   let type = "upstream_error"
@@ -239,10 +242,10 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (code === "TIMEOUT" || code === "NETWORK") {
     status = 503
     type = "upstream_unavailable"
-  } else if (MODEL_CODES.has(code) && raw !== 403) {
+  } else if (MODEL_CODES.has(code) && !vendorPriority) {
     status = 404
     type = "model_not_found"
-  } else if (raw !== 403) {
+  } else if (!vendorPriority) {
     // 字符串码 "400"/"403"/"429" 与数字码走同一张表；否则同一错误在不同路径语义不一致。
     // 上游显式 403（权限/VIP）优先于模型码的 404 映射：NO_PERMISSION+403 应报 permission_error
     // 而非 model_not_found，免得 agent 误判成模型名打错（audit-127 P3-1）。raw 缺省时仍按码表归 404。

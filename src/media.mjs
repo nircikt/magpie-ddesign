@@ -93,7 +93,8 @@ export function assetUrl(key) {
 }
 
 export function normalizeTask(record) {
-  const rawWorks = record?.worksItems ?? record?.results ?? record?.works
+  // 空数组也回退下一字段：worksItems:[] 不该屏蔽 results 里的真产物（audit-129 P3-6）
+  const rawWorks = [record?.worksItems, record?.results, record?.works].find((item) => Array.isArray(item) && item.length) ?? []
   const works = (Array.isArray(rawWorks) ? rawWorks : []).map(normalizeWorks).filter((item) => item.url)
   const state = upper(record?.state)
   const status = upper(record?.status)
@@ -142,8 +143,10 @@ export function pickAllowed(allowed, wanted, fallback) {
 /** 比例：在合法值里找与目标比例最接近的那个。 */
 export function pickRatio(allowed, wanted) {
   const list = Array.isArray(allowed) ? allowed : []
-  if (!list.length) return wanted ?? "1_1"
-  const text = String(wanted ?? "")
+  // 归一分隔符：OpenAI 客户端常传 9:16 / 9/16 / 9x16，只认下划线会把竖屏解析成 NaN→list[0] 横屏，
+  // 静默出错误方向（audit-129）。与 parseSize 接受 x*X× 口径对齐；空串回退默认而非 list[0]。
+  const text = String(wanted ?? "").trim().replace(/[:/xX×]/g, "_")
+  if (!list.length) return text || "1_1"
   if (list.includes(text)) return text
   const [tw, th] = text.split("_").map(Number)
   if (!tw || !th) return list[0]

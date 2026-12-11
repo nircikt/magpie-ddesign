@@ -659,6 +659,22 @@ test("refSourcesOf 跨字段去重：同一张图双写 image+image_url 只算�
   assert.deepEqual(objOk.images, ["https://cdn.example.com/a.png"], "{url} 与字符串同 URL 仍去重")
 })
 
+test("refSourcesOf 只放行字符串与二进制：裸数字/布尔/NaN/嵌套数组不得穿透（audit-129 P3）", () => {
+  const junk = refSourcesOf({ image: [123, true, false, NaN, ["https://cdn.example.com/nested.png"], "https://cdn.example.com/a.png"] })
+  assert.deepEqual(junk.images, ["https://cdn.example.com/a.png"], "非字符串非二进制垃圾必须全过滤")
+  const vids = refSourcesOf({ reference_videos: [0, false, "https://cdn.example.com/v.mp4"] })
+  assert.deepEqual(vids.videos, ["https://cdn.example.com/v.mp4"])
+  // 合法二进制仍透传并按内容去重
+  const bin = refSourcesOf({ image: [Buffer.from([1, 2]), Buffer.from([1, 2]), new Uint8Array([3, 4])] })
+  assert.equal(bin.images.length, 2, "同字节 Buffer 去重，不同 Uint8Array 保留")
+  // 合法字符串形态不受影响
+  const ok = refSourcesOf({ image: ["https://cdn.example.com/a.png", "data:image/png;base64,AAAA", { url: "https://cdn.example.com/a.png" }] })
+  assert.deepEqual(ok.images, ["https://cdn.example.com/a.png", "data:image/png;base64,AAAA"])
+  // 空白 url 与裸空白串 trim 后归一为 null，与 firstMedia 口径对齐（audit-129 P3-5）
+  const ws = refSourcesOf({ image: [{ url: "   " }, "   ", "  https://cdn.example.com/a.png  "] })
+  assert.deepEqual(ws.images, ["https://cdn.example.com/a.png"], "空白过滤、两端空格 trim 后去重")
+})
+
 test("parseMediaRequest：FormData 实例不覆盖 content-type，缺 boundary 不再静默吞成 {}（audit-123 P3-6）", async () => {
   const form = new FormData()
   form.append("prompt", "画一只猫")

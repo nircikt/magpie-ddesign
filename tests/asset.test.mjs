@@ -161,6 +161,17 @@ test("pickRatio 在允许值里选最接近的比例", () => {
   assert.equal(pickRatio(["2_3"], "16_9"), "2_3")
 })
 
+test("pickRatio 归一 colon/slash/x 分隔符，竖屏不再静默反向成横屏（audit-129）", () => {
+  const allowed = ["16_9", "9_16", "1_1"]
+  assert.equal(pickRatio(allowed, "9:16"), "9_16", "colon 竖屏必须出竖屏")
+  assert.equal(pickRatio(allowed, "9/16"), "9_16")
+  assert.equal(pickRatio(allowed, "9x16"), "9_16")
+  assert.equal(pickRatio(allowed, "16:9"), "16_9")
+  assert.equal(pickRatio(allowed, "9_16"), "9_16", "下划线原样仍对")
+  assert.equal(pickRatio([], "9:16"), "9_16", "无约束时归一后放行")
+  assert.equal(pickRatio([], ""), "1_1", "空串回退默认而非 list[0]")
+})
+
 test("pickClarity 在允许值里选最接近的档位", () => {
   assert.equal(pickClarity(["1K", "2K"], "4K"), "2K")
   assert.equal(pickClarity(["2K"], "1K"), "2K")
@@ -233,12 +244,15 @@ test("sniffExt 认得 AVIF：不当 mp4 上传，走明确拒（audit-111 P3-4�
 
 test("ossPut TLS 握手挂死受连接阶段计时器约束（第七轮）", async () => {
   // TCP 接受但永不讲 TLS：secureConnect 不触发，guard 必须按 timeoutMs 兜底
-  const blackhole = net.createServer(() => {})
+  const blackhole = net.createServer((sock) => { sock.on("error", () => {}) })
   await new Promise((resolve) => blackhole.listen(0, "127.0.0.1", resolve))
   const port = blackhole.address().port
-  const started = Date.now()
-  const error = await ossPut(`https://127.0.0.1:${port}/put`, {}, Buffer.from("x"), { timeoutMs: 300 }).catch((e) => e)
-  blackhole.close()
-  assert.equal(error.code, "TIMEOUT")
-  assert.ok(Date.now() - started < 1500, `握手挂死必须及时触发，实际 ${Date.now() - started}ms`)
+  try {
+    const started = Date.now()
+    const error = await ossPut(`https://127.0.0.1:${port}/put`, {}, Buffer.from("x"), { timeoutMs: 300 }).catch((e) => e)
+    assert.equal(error.code, "TIMEOUT")
+    assert.ok(Date.now() - started < 1500, `握手挂死必须及时触发，实际 ${Date.now() - started}ms`)
+  } finally {
+    blackhole.close()
+  }
 })

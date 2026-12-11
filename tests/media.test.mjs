@@ -76,6 +76,16 @@ test("normalizeTask 兼容状态近义词和缺字段", () => {
   assert.equal(normalizeTask({ worksItems: null }).works.length, 0)
 })
 
+test("normalizeTask 空 worksItems 不屏蔽 results 真产物（audit-129 P3-6）", () => {
+  const task = normalizeTask({ state: "SUCCEED", worksItems: [], results: [{ fileId: "y" }] })
+  assert.equal(task.works.length, 1, "空数组应回退下一字段")
+  assert.ok(task.works[0].url.includes("y"))
+  // 首选字段非空时仍优先
+  const both = normalizeTask({ state: "SUCCEED", worksItems: [{ fileId: "x" }], results: [{ fileId: "y" }] })
+  assert.equal(both.works.length, 1)
+  assert.ok(both.works[0].url.includes("x"))
+})
+
 test("waitForTask 轮询间隔中取消要立刻退出，不再白等一个 interval", async () => {
   const real = globalThis.fetch
   globalThis.fetch = async () => new Response(JSON.stringify({ success: true, data: { publicId: "p1", state: "GENERATING", status: "RUNNING" } }), { status: 200, headers: { "content-type": "application/json" } })
