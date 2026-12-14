@@ -260,20 +260,13 @@ await section("3/8 工厂形状（config / auth / provider）", async () => {
   check(provider.id === PROVIDER_ID, `hooks.provider.id === "${PROVIDER_ID}"`, `实际 ${show(provider.id)}`, show(provider.id))
   check(typeof provider.models === "function", "hooks.provider.models 是 function", `实际 ${typeof provider.models}`)
 
-  const tool = hooks.tool
-  must(tool && typeof tool === "object", "hooks.tool 存在（只读工具集）", `实际 ${show(typeof tool)}`)
-  const badTools = []
-  for (const [name, t] of Object.entries(tool)) {
-    if (!/^[A-Za-z0-9_-]{1,48}$/.test(name)) badTools.push(`${name}(名字非法)`)
-    if (typeof t?.description !== "string" || !t.description.trim()) badTools.push(`${name}(缺 description)`)
-    if (t?.args?.type !== "object" || typeof t?.args?.properties !== "object") badTools.push(`${name}(args 不是 JSON Schema 对象)`)
-    if (t?.args?.additionalProperties !== false) badTools.push(`${name}(args 未关 additionalProperties)`)
-    if (typeof t?.execute !== "function") badTools.push(`${name}(缺 execute)`)
-  }
-  check(badTools.length === 0, "每个 tool 短名/description/args schema/execute 齐全", summarize(badTools), Object.keys(tool).join("、"))
-  const wantTools = ["balance", "tasks", "records", "generating"]
-  const missTools = wantTools.filter((name) => !tool[name])
-  check(missTools.length === 0, "四个只读工具齐全（balance/tasks/records/generating）", `缺 ${missTools.join("、")}`, wantTools.join("、"))
+  // 本插件是纯供应商反代：不得注册 tool（工具 schema 会占每次请求的上行字节）。
+  check(
+    hooks.tool === undefined,
+    "hooks.tool 不存在（纯反代，不注册 MCP 工具）",
+    `实际 ${show(typeof hooks.tool)}${hooks.tool && typeof hooks.tool === "object" ? `：${Object.keys(hooks.tool).join("、")}` : ""}`,
+    "undefined",
+  )
 })
 
 // ────────────────────────────── 4. config 静态模型 ──────────────────────────────

@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.1.0 — 2026-12-14
+
+**精简为纯供应商反代：移除全部 MCP 工具面。** 破坏性变更（对依赖 `balance`/`tasks`/`records`/`generating` 四个工具的调用方），故进 minor 而非 patch。基于 1.0.26（保留 BUG #535 `error_finish` 修复）。
+
+- **动机（实测字节账）**：工具定义随**每一次**请求进 `tools` 数组。本机实测单回合上行 ≈ 210 KB，其中 tools 占 ≈ 155 KB（74%）；本插件四个只读账号工具的 JSON Schema ≈ 2.9 KB，装着就每回合付一次，与是否调用无关。反代插件应当只提供 provider，不该顺带让 agent 背一份用不上的 schema。
+- **删 `tool` 出口**：`index.mjs` 去掉 `import { createTools }` 与 `tool: createTools({ fetcher })`；工厂返回值只有 `config` / `auth` / `provider`。注入 `options.fetch` 的实例同样不长工具面。
+- **删 `src/tools.mjs`**（9,064 字节）与 `tests/tools.test.mjs`（14 例）。`createTools`/`pickAccount`/`readStore`/`recordsOf`/`storeDirOf`/`magpieConfigDir` 一并移除——它们只服务工具层，无其他调用方（1.0.26 新增的 `src/auth.mjs` 错误终态归一化与 `tests/error-finish.test.mjs` 均不依赖工具层，已确认零引用）。
+- **能力不丢，换出口**：余额与今日到期仍由 `auth.usage` 卡片显示（「刷新堆豆」即时重取）；任务与签到状态由卡片待完成数 + 「每日签到」「领取任务与签到奖励」按钮覆盖；活动页按钮保留。`auth` 的六个钩子（methods/loader/usage/checkin/action + provider）一个没动，登录态与 `plugin-auth.json` 不受影响。
+- **`points.mjs` 保持原样**：`readBalance`/`readExpiring`/`readTasks`/`findDailyTask` 仍被 `auth.mjs` 的 usage/checkin/action 调用。`readRecords` 回到「有实现有测试、生产零调用」状态（1.0.25 曾靠工具层接线），作为站点 API 包装保留并继续被 `points.test.mjs` 覆盖，不删以免动测试面。
+- **自检反转**：`scripts/check.mjs` 原「hooks.tool 存在」+「四工具齐全」+「每个 tool schema 齐全」三条断言，替换为一条反向断言「hooks.tool 不存在（纯反代，不注册 MCP 工具）」，防止工具面回流。
+- **新增回归**：`tests/contract.test.mjs` 加「纯反代：不注册任何 MCP 工具」，同时断言 `plugin.tool === undefined`、`"tool" in plugin === false`，并对注入 fetch 的实例再验一次。
+- **文档**：README 首段与功能表改口径；「只读工具」章节重写为「不注册 MCP 工具」，附字节账与「想查什么 → 现在从哪儿看」对照表；目录树删 `src/tools.mjs`、`index.mjs` 标注「无 tool」。
+
 ## 1.0.26 — 2026-12-14
 
 修复宿主侧「`Provider finish_reason: error_finish`」：上游把真错误包成 200 + assistant 正文 + 非标准终态，插件一路透传成假成功（KNOWN_ISSUES 陷阱 #535）。

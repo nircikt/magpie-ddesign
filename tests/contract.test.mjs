@@ -29,6 +29,15 @@ test("入口只导出插件与 _internal，钩子齐全", async () => {
   assert.equal(typeof plugin.provider.models, "function")
 })
 
+test("纯反代：不注册任何 MCP 工具（tool 出口必须缺席）", async () => {
+  const plugin = await DDesignPlugin()
+  assert.equal(plugin.tool, undefined)
+  assert.equal("tool" in plugin, false)
+  // 注入 fetch 的实例也一样，不因 options 而多长出工具面
+  const injected = await DDesignPlugin({}, { fetch: async () => new Response("{}") })
+  assert.equal(injected.tool, undefined)
+})
+
 test("登录方式：浏览器 + 粘贴 Cookie，没有第三方浏览器名", async () => {
   const plugin = await DDesignPlugin()
   const labels = plugin.auth.methods.map((method) => method.label)
