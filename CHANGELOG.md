@@ -1,5 +1,28 @@
 # 更新记录
 
+## 1.0.26 — 2026-12-14
+
+修复宿主侧「`Provider finish_reason: error_finish`」：上游把真错误包成 200 + assistant 正文 + 非标准终态，插件一路透传成假成功（KNOWN_ISSUES 陷阱 #535）。
+
+- **修（错误终态帧被当成正常内容透传）**：d.design 的 qwen 通道在 token 配额（TPM）超限时回
+  `{"choices":[{"delta":{"content":"{\"error\":{…\"code\":\"rate_limit_exceeded\"}}"},"finish_reason":"error_finish"}]}`，
+  HTTP 仍是 200。插件原守卫「choices 在场且非空 = 正常内容」于是放行，宿主只认 stop/length/tool_calls，
+  只能抛 `LlmError: Provider finish_reason: error_finish`——没有 retry-after、不退避、不换号，用户看到的是
+  一句无从下手的通用失败。**修法**：`upstreamErrorFromText` 的 `envelopeError` 前置 `terminalErrorOf`——
+  finish_reason 为 `error_finish`/`network_error`（或 `error`/`failed`/`upstream_error` 且正文确有错误 JSON）时，
+  解析 `delta.content`/`message.content` 里内嵌的 `{error:{…}}` 或 `{success:false,…}` 信封，归一成插件自己的错误响应。
+  错误判据仍先于内容判据，三条聊天路径（流式首块 peek、非流式、非 SSE ctype）同一口径。
+- **分类不打 credit（关键）**：判定为通道级限流（`rate_limit*` / `quota exceeded` / `allocated quota` / `token-limit` / TPM / RPM / 限流）
+  → **429 + retry-after: 60，但 credit 不打**；其余 → 502 + `x-magpie-sign-in: kept`。两处都不打 `credit:"exhausted"`：
+  上游文案里带 "quota" 会被 CREDIT_WORDS 命中，一旦打标宿主会把**健康账号**判成欠费、排到队尾甚至停掉重试
+  ——矛盾点正是「账号余额没耗尽，只是这个大请求超了通道 TPM」。为此 `chatErrorResponse` 新增 `credit:false` 开关（402 仍硬打）。
+- **`content_filter` 归 400**：审核拦截是确定性拒绝，让 agent 换说法而不是当上游故障重试。
+- **模糊终态值不瞎判**：只有 `error`/`failed`/`failure`/`upstream_error` 这类自证力弱的 reason 才要求正文确实解析出错误节点，
+  避免把上游某个自定义的正常结束标记误判成错误；`error_finish`/`network_error` 无内嵌正文时也给 502（至少不再是 200 假成功）。
+- **变异验证**：关掉 `terminalErrorOf` 调用 → 6 个新用例 fail；恢复 → 8/8。
+- **回归**：`node --test` **220 通过 / 0 失败**（212→220，新增 tests/error-finish.test.mjs 8 例）；`node scripts/check.mjs` **73 / 0**。
+- **真机复现**（网关 3425，ddesign/qwen4-max，308KB 大请求）：修前 200 + `finish_reason:"error_finish"` 假成功；修后 429 + `retry-after: 60`，body `{"error":{"type":"rate_limit_error","code":"rate_limited",…}}` 无 credit。
+
 ## 1.0.25 — 2026-12-12
 
 第二十三轮：全代码三维体检（bug / 臃肿 / 功能遗漏）。audit-149 独立审计 + 主会话逐条复现，8 个 bug 全修、死代码清理、补齐 4 个只读工具（此前插件零 tool，流水查询等能力实现了却没暴露）。

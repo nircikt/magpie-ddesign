@@ -467,20 +467,26 @@ export function firstMedia(...candidates) {
 }
 
 /** 上游的真实失败要给宿主真实状态码，否则插件测试假 ✓、agent 拿到空回复还当成功。 */
-function chatErrorResponse(status, message, { quota = false } = {}) {
+function chatErrorResponse(status, message, { quota = false, credit = null } = {}) {
   const code = status === 401 ? "sign_in_required"
     : status === 403 ? "model_forbidden"
       : status === 404 ? "model_not_found"
-        : status === 429 ? "rate_limited"
-          : "upstream_error"
+        : status === 400 ? "invalid_request"
+          : status === 429 ? "rate_limited"
+            : "upstream_error"
   const type = status === 401 ? "authentication_error"
     : status === 403 ? "permission_error"
       : status === 404 ? "model_not_found"
-        : status === 429 ? "rate_limit_error"
-          : "upstream_error"
+        : status === 400 ? "invalid_request_error"
+          : status === 429 ? "rate_limit_error"
+            : "upstream_error"
   // 402 是天然欠费语义，与 errorResponse 同口径打 credit 标记（audit-149 A1：chat 路径曾漏 402）；
   // 共用 CREDIT_WORDS，避免两套映射器词表漂移。
-  const quotaHit = status === 402 || (status === 429 && (quota || CREDIT_WORDS.test(message)))
+  // credit:false 给「通道级 token 限流」用：它的文案里带 quota，但账号余额没耗尽，
+  // 打了 credit=exhausted 会让宿主把健康账号判成欠费、排到队尾甚至停掉重试（BUG #535）。
+  const quotaHit = credit === false
+    ? status === 402
+    : status === 402 || (status === 429 && (quota || CREDIT_WORDS.test(message)))
   const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
   const headers = { "content-type": "application/json" }
   // 403 是「这个模型不让你用」，不是登录失效：标 kept 免得宿主把账号摘掉。
@@ -493,6 +499,65 @@ function chatErrorResponse(status, message, { quota = false } = {}) {
   return new Response(JSON.stringify({ error }), { status, headers })
 }
 
+// 上游把真错误塞进 assistant 正文、再把 finish_reason 标成非标准终态时，HTTP 依然是 200：
+// 实测 d.design 的 qwen 通道在 token 配额（TPM）超限时会回
+//   {"choices":[{"delta":{"content":"{\"error\":{…\"code\":\"rate_limit_exceeded\"}}"},"finish_reason":"error_finish"}]}
+// 宿主只认 stop/length/tool_calls，其余一律判失败并抛 `Provider finish_reason: error_finish`——
+// 既拿不到 retry-after，也不会退避换号。这类帧必须在插件里归一成真正的错误响应（BUG #535）。
+const ERROR_FINISH_REASONS = new Set(["error_finish", "error", "network_error", "upstream_error", "failed", "failure"])
+// 可以靠"确有内嵌错误 JSON"之外的语义自证的终态值；其余模糊值必须解析出错误节点才算，
+// 免得把上游某个自定义的正常结束标记误判成错误。
+const STATED_ERROR_REASONS = new Set(["error_finish", "network_error"])
+// 通道级限流（TPM/RPM/token 配额）：等一会儿能恢复，但绝不是堆豆余额耗尽。
+const RATE_LIMIT_SIGNALS = /rate[_ -]?limit|too many requests|quota exceeded|allocated quota|token[_ -]?limit|\btpm\b|\brpm\b|throttl|限流|并发/i
+
+/** content 里内嵌的错误 JSON（上游把错误当正文下发）。认不出返回 null。 */
+function embeddedErrorOf(value) {
+  let node = value
+  if (typeof node === "string") {
+    const text = node.trim()
+    if (!text || (text[0] !== "{" && text[0] !== "[")) return null
+    try { node = JSON.parse(text) } catch { return null }
+  }
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null
+  // 形态一 { error: {…} }；形态二 { success:false, code, message }
+  const inner = (node.error && typeof node.error === "object" && !Array.isArray(node.error))
+    ? node.error
+    : node.success === false ? node : null
+  if (!inner) return null
+  const message = inner.message ?? inner.msg ?? inner.detailMessage ?? inner.error_message ?? node.message ?? node.msg
+  const code = inner.code ?? node.code
+  const type = inner.type ?? node.type
+  if (!message && !code && !type) return null
+  return { message: String(message ?? ""), code: String(code ?? ""), type: String(type ?? "") }
+}
+
+/** finish_reason 非标准终态 → 归一成错误响应；认不出返回 null。 */
+function terminalErrorOf(json) {
+  const choices = Array.isArray(json?.choices) ? json.choices : []
+  for (const choice of choices) {
+    const reason = String(choice?.finish_reason ?? "").trim().toLowerCase()
+    if (!reason) continue
+    if (reason === "content_filter") {
+      return chatErrorResponse(400, "堆友上游内容审核拦截（finish_reason: content_filter），换个说法重试")
+    }
+    if (!ERROR_FINISH_REASONS.has(reason)) continue
+    const embedded = embeddedErrorOf(choice?.delta?.content ?? choice?.message?.content)
+    if (!embedded && !STATED_ERROR_REASONS.has(reason)) continue
+    const detail = embedded ? [embedded.type, embedded.code].filter(Boolean).join("/") : ""
+    const message = embedded?.message || `堆友上游返回了错误终态（finish_reason: ${reason}）`
+    const rated = RATE_LIMIT_SIGNALS.test(`${embedded?.type ?? ""} ${embedded?.code ?? ""} ${message}`)
+    // 限流归 429 + retry-after，让宿主退避/换号；其余按上游故障 502（带 kept，别摘账号）。
+    // 两条都不打 credit：账号额度没耗尽，只是这个通道的大请求超限。
+    return chatErrorResponse(
+      rated ? 429 : 502,
+      detail ? `${message}（${detail}）` : message,
+      { credit: false },
+    )
+  }
+  return null
+}
+
 /** 从上游正文/SSE 首块里认出错误信封；认不出返回 null。 */
 export function upstreamErrorFromText(text) {
   const body = String(text ?? "").trim()
@@ -503,6 +568,9 @@ export function upstreamErrorFromText(text) {
   const candidates = dataLines.length ? dataLines : [body]
   const envelopeError = (json) => {
     if (!json || typeof json !== "object") return null
+    // ⓪ 错误终态优先：「choices 在场且非空」的守卫会把内嵌错误帧当正常内容放行（BUG #535）。
+    const terminal = terminalErrorOf(json)
+    if (terminal) return terminal
     if (Array.isArray(json.choices) && !isEmptyReply([json])) return null
     const rawCode = json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
