@@ -9,7 +9,7 @@ import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
 import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, CREDIT_WORDS } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
-import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readTasks, readUser } from "./points.mjs"
+import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readRecords, readTasks, readUser } from "./points.mjs"
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask } from "./media.mjs"
@@ -107,6 +107,45 @@ function planOf(teamId, user) {
 const USAGE_OK_TTL_MS = 60_000
 const USAGE_FAIL_TTL_MS = 5_000
 const usageCache = new Map()
+const SPEND_WINDOW_DAYS = 30
+
+function localDateKey(date = new Date()) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, "0")
+  const day = String(date.getDate()).padStart(2, "0")
+  return `${year}-${month}-${day}`
+}
+
+function recordTime(record) {
+  const value = Date.parse(String(record?.createdAt ?? ""))
+  return Number.isFinite(value) ? value : null
+}
+
+/** 流水里的正数是发放，负数是消费；只展示花钱，不把签到/任务奖励算成「已用」。 */
+function spendSummary(records) {
+  const today = localDateKey()
+  const cutoff = Date.now() - SPEND_WINDOW_DAYS * 24 * 3600_000
+  let todaySpend = 0
+  let windowSpend = 0
+  let lastSpend = null
+  const recent = []
+  for (const record of Array.isArray(records) ? records : []) {
+    const count = Number(record?.count)
+    const cost = Number(record?.costPoint)
+    const amount = count < 0 && Number.isFinite(cost) && cost > 0 ? -cost : count
+    if (!Number.isFinite(amount) || amount >= 0) continue
+    const time = recordTime(record)
+    if (time != null && time < cutoff) continue
+    const spent = Math.abs(amount)
+    windowSpend += spent
+    if (time != null && localDateKey(new Date(time)) === today) todaySpend += spent
+    if (time != null && time > Date.now() - 5 * 60_000 && (lastSpend == null || time > lastSpend.at)) {
+      lastSpend = { at: time, amount: spent, desc: String(record?.desc ?? record?.model ?? ""), unit: "堆豆" }
+    }
+    if (recent.length < 10) recent.push(record)
+  }
+  return { todaySpend, windowSpend, lastSpend, recent, windowDays: SPEND_WINDOW_DAYS }
+}
 
 function usageCacheKey(credential) {
   // 全 cookie 指纹：尾 32 字符相同的两个账号不能串余额（accountIdOf 同款做法）。
@@ -127,17 +166,19 @@ export function usageHook(fetcher = null) {
     const hit = usageCache.get(cacheKey)
     if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_FAIL_TTL_MS)) return hit.value
     try {
-      const [balance, user, tasks, expiring, recent] = await Promise.all([
+      const [balance, user, tasks, expiring, recent, records] = await Promise.all([
         readBalance(credential),
         readUser(credential).catch(() => null),
         readTasks(credential).catch(() => null),
         readExpiring(credential).catch(() => null),
         readRecent(credential).catch(() => null),
+        readRecords(credential, { pageSize: 100 }).catch(() => null),
       ])
       // 过期时间已经过去的不能再算「今天到期」（差值是负数，直接比 <24h 会恒真）
       const expireAt = recent?.pointExpireDate ? Date.parse(recent.pointExpireDate) : NaN
       const dueSoon = Number.isFinite(expireAt) && expireAt > Date.now() && expireAt - Date.now() < 24 * 3600_000 ? recent.pointCount ?? null : null
       const dueToday = expiring?.pointCount ?? dueSoon
+      const spend = spendSummary(records)
       // 堆豆是钱包余额，站点没有"总额度"：只给 display/balance，
       // 连 amount 也不给——宿主见到 amount 没 limit 时会自己推算 used，反而算出"已用尽"。
       const windows = [
@@ -151,6 +192,12 @@ export function usageHook(fetcher = null) {
               aside: true,
             }
           : { name: "堆豆", display: "余额未知（站点未返回）", aside: true },
+        ...(records ? [{
+          name: "积分消耗",
+          display: `今日已花 ${spend.todaySpend} 堆豆 · 近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆`,
+          detail: spend.lastSpend ? `最近：${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount} 堆豆` : `最近 ${spend.windowDays} 天没有扣豆记录`,
+          aside: true,
+        }] : []),
         ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
@@ -168,7 +215,9 @@ export function usageHook(fetcher = null) {
           { id: "claim-all", label: "领取任务与签到奖励" },
           { id: "activity", label: "打开活动页" },
           { id: "refresh", label: "刷新堆豆" },
+          { id: "spend", label: "查看积分明细" },
         ],
+        ...(records ? { spending: spend } : {}),
       }
       usageCache.set(cacheKey, { at: Date.now(), ok: true, value })
       return value
@@ -863,6 +912,28 @@ export function actionHook(fetcher = null) {
         return { message: `${amountText}${due}` }
       } catch (error) {
         return { message: `读余额失败：${String(error?.message ?? error)}` }
+      }
+    }
+    if (id === "spend") {
+      invalidateUsage(credential)
+      try {
+        const records = await readRecords(credential, { pageSize: 100, signal })
+        const spend = spendSummary(records)
+        const recent = spend.recent.map((record) => {
+          const cost = Number(record?.costPoint)
+          const amount = Math.abs(Number(record?.count)) || (Number.isFinite(cost) ? Math.abs(cost) : 0)
+          const desc = String(record?.desc ?? record?.model ?? "消耗")
+          return `${String(record?.createdAt ?? "").slice(5, 16)} ${desc} -${amount}`
+        })
+        return {
+          message: `今日已花 ${spend.todaySpend} 堆豆，近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆；最近扣豆：${spend.lastSpend ? `${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount}` : "无"}`,
+          recent,
+          spending: spend,
+        }
+      } catch (error) {
+        return { message: `读积分明细失败：${String(error?.message ?? error)}` }
+      } finally {
+        invalidateUsage(credential)
       }
     }
     if (id === "claim-all") {

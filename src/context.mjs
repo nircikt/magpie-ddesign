@@ -17,6 +17,8 @@ export const API = {
   tasks: "/api/point/queryPointTaskNew",
   finishTask: "/api/point/finishTask",
   records: "/api/point/listPointRecord",
+  recordsV2: "/api/point/queryPointRecords",
+  consumption: "/api/v1/aigc/records/list",
   expiring: "/api/point/getExpiringBalance",
   recentPoint: "/api/point/getPointRecentPoint",
   mediaModels: "/api/v1/aigc/model/listIntegrateModel/new",

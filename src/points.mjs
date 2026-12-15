@@ -142,16 +142,43 @@ export async function readRecent(credential, { signal } = {}) {
 }
 
 export async function readRecords(credential, { pageNo = 1, pageSize = 20, signal } = {}) {
-  const data = await request(credential, API.records, { method: "POST", body: { pageNo, pageSize }, signal })
+  const data = await readRecordsFirstAvailable(credential, { pageNo, pageSize, signal })
   const list = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
   return list.map((item) => ({
-    count: numOrNull(item?.count) ?? 0,
+    // 旧端点用有符号 count（负数=消费）；新端点/生成记录只给正数 costPoint，
+    // 统一成负 count 交给 spendSummary，正数发放不在此列。
+    costPoint: numOrNull(item?.costPoint) ?? 0,
+    count: numOrNull(item?.count) ?? (numOrNull(item?.costPoint) != null ? -Math.abs(numOrNull(item.costPoint)) : 0),
     actionType: String(item?.actionType ?? ""),
-    desc: String(item?.actionTypeDesc ?? ""),
+    desc: String(item?.actionTypeDesc ?? item?.model ?? ""),
+    model: item?.model ?? null,
     createdAt: item?.gmtCreate ?? null,
     // 站点真实字段是 gmtExpiredlid（历史拼写）；兼容 gmtExpired/gmtExpire 防上游改名后到期日恒 null
     expiresAt: item?.gmtExpiredlid ?? item?.gmtExpired ?? item?.gmtExpire ?? null,
   }))
+}
+
+/** listPointRecord 在部分账号上被站点下线；queryPointRecords 是当前页面使用的新端点。
+ *  逐个试、只吞「接口不存在」，登录失效/限流/网络错误继续上抛，不把失败伪装成空流水。 */
+async function readRecordsFirstAvailable(credential, options) {
+  const errors = []
+  for (const path of [API.recordsV2, API.records]) {
+    try {
+      return await request(credential, path, { method: "POST", body: { pageNo: options.pageNo, pageSize: options.pageSize }, signal: options.signal, retries: 0 })
+    } catch (error) {
+      const code = String(error?.code ?? "")
+      const status = Number(error?.status ?? 0)
+      if (isSignInError(error) || code === "ABORTED" || code === "QUOTA_LIMIT" || status === 429) throw error
+      errors.push(error)
+    }
+  }
+  const error = new Error("堆友堆豆流水接口不可用")
+  error.cause = errors
+  throw error
+}
+
+function isSignInError(error) {
+  return String(error?.code ?? "") === "SIGN_IN_REQUIRED" || Number(error?.status ?? 0) === 401
 }
 
 export async function readUser(credential, { signal } = {}) {
