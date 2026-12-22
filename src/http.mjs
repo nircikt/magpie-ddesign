@@ -6,12 +6,16 @@
 import { WEB_BASE } from "./context.mjs"
 import { fetcherOf } from "./fetch-impl.mjs"
 
-/** 整段读取响应体也要防空闲挂死：首字节后上游不动时按超时报错，不永久等。 */
-export async function readResponseText(response, idleMs = 30_000) {
+/** 响应体上限：站点 JSON 正常只有几 KB；无上限读取会被畸形/超大响应打爆宿主内存。 */
+export const RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+
+/** 整段读取响应体也要防空闲挂死：首字节后上游不动时按超时报错，不永久等；并限制总体积。 */
+export async function readResponseText(response, idleMs = 30_000, maxBytes = RESPONSE_MAX_BYTES) {
   if (!response.body) return response.text()
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let text = ""
+  let bytes = 0
   for (;;) {
     const read = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { reader.cancel().catch(() => {}); reject(new DesignError("响应体读取超时", { code: "TIMEOUT", retryable: true })) }, idleMs)
@@ -21,9 +25,34 @@ export async function readResponseText(response, idleMs = 30_000) {
       )
     })
     if (read.done) break
-    if (read.value) text += decoder.decode(read.value, { stream: true })
+    if (read.value) {
+      bytes += read.value.byteLength ?? 0
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new DesignError(`响应体超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "BAD_PAYLOAD", status: 502 })
+      }
+      text += decoder.decode(read.value, { stream: true })
+    }
   }
   return text + decoder.decode()
+}
+
+/** Retry-After：秒数或 HTTP 日期都认；解析不出返回 null。 */
+export function retryAfterMsOf(response) {
+  const raw = String(response?.headers?.get?.("retry-after") ?? "").trim()
+  if (!raw) return null
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000)
+  const at = Date.parse(raw)
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null
+}
+
+/** 用户取消：宿主/上游把 abort 包成 DOMException 或普通 Error 都要认出来（不能报成上游故障）。 */
+export function isAbortError(error) {
+  if (!error) return false
+  if (error instanceof DesignError) return error.code === "ABORTED"
+  const name = String(error.name ?? "")
+  return name === "AbortError" || String(error.code ?? "") === "ABORT_ERR"
 }
 
 // 排查用：只记录「哪个接口、什么状态、凭据形态」，绝不记录凭据内容。
@@ -38,13 +67,14 @@ function debugLog(entry) {
 }
 
 export class DesignError extends Error {
-  constructor(message, { code, status, payload, retryable = false } = {}) {
+  constructor(message, { code, status, payload, retryable = false, retryAfterMs = null } = {}) {
     super(message)
     this.name = "DesignError"
     this.code = code ?? null
     this.status = status ?? null
     this.payload = payload ?? null
     this.retryable = retryable
+    this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -132,10 +162,11 @@ export async function request(credential, path, { method, body, signal, timeoutM
           status: exhausted ? 429 : response.status,
           payload,
           retryable: exhausted ? false : isRetryable(response.status),
+          retryAfterMs: retryAfterMsOf(response),
         })
       }
       if (!response.ok) {
-        throw new DesignError(`堆友接口返回 ${response.status}`, { status: response.status, payload, retryable: isRetryable(response.status) })
+        throw new DesignError(`堆友接口返回 ${response.status}`, { status: response.status, payload, retryable: isRetryable(response.status), retryAfterMs: retryAfterMsOf(response) })
       }
       if (payload === null) throw new DesignError("堆友接口返回了非 JSON 内容", { code: "BAD_PAYLOAD", status: response.status })
       return payload.data ?? null
@@ -145,7 +176,11 @@ export async function request(credential, path, { method, body, signal, timeoutM
       if (signal?.aborted) throw new DesignError("请求已取消", { code: "ABORTED" })
       const retryable = error instanceof DesignError ? error.retryable : true
       if (canRetryVerb && attempt <= retries && retryable) {
-        await sleep(300 * attempt, signal)
+        // 尊重上游 Retry-After；但超过 5s 就不在插件里干等（会卡住卡片/登录），把退避交回宿主。
+        const hinted = error instanceof DesignError ? error.retryAfterMs : null
+        const wait = Number.isFinite(hinted) && hinted > 0 ? hinted : 300 * attempt
+        if (wait > 5000) throw error
+        await sleep(wait, signal)
         continue
       }
       throw error instanceof DesignError
@@ -167,6 +202,9 @@ const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE
 const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
 const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
 export const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
+// 通道级限流（TPM/RPM/token 配额）：文案里常带 quota/额度，但账号余额没耗尽。
+// 命中这些信号时绝不打 credit=exhausted，否则健康账号会被宿主判成欠费（BUG #535 同型）。
+export const RATE_LIMIT_SIGNALS = /rate[_ -]?limit|too many requests|quota exceeded|allocated quota|token[_ -]?limit|\btpm\b|\brpm\b|throttl|限流|并发|频繁/i
 
 /** 只有这些码才代表「额度真的没了」；普通数字 429 是限流，不是欠费。 */
 export function isQuotaCode(value) {
@@ -202,11 +240,17 @@ function creditExhausted(payload, status) {
   const code = String(payload?.code ?? "")
   if (QUOTA_CODES.has(code)) return true
   const message = String(payload?.message ?? payload?.detailMessage ?? "")
-  return CREDIT_WORDS.test(message)
+  return CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message)
 }
 
 /** 给 agent 的错误体：状态码按错误性质分层，body 保持 OpenAI 形状。 */
 export function errorResponse(error, fallbackMessage = "堆友接口暂时不可用") {
+  // 用户取消不是上游故障：499 cancelled，别让宿主把它当失败重试（audit-24 D5）。
+  if (isAbortError(error)) {
+    return new Response(JSON.stringify({ error: { type: "cancelled", code: "ABORTED", message: "请求已取消" } }), {
+      status: 499, headers: { "content-type": "application/json" },
+    })
+  }
   const design = error instanceof DesignError ? error : null
   const code = String(design?.code ?? "upstream_error")
   const message = String(design?.message ?? error?.message ?? fallbackMessage)
@@ -223,6 +267,7 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   else if (raw === 403) type = "permission_error"
   else if (raw === 404) type = "model_not_found"
   else if (raw === 429) type = "rate_limit_error"
+  else if (raw === 402) type = "insufficient_quota"
   // 其余显式 4xx（400/405/409…，除 402 欠费）是确定性客户端错误，归 invalid_request_error，
   // 不让 agent 当上游故障反复重试（如外部参考图永久坏链 400，audit-147 P3-4）。
   else if (raw >= 400 && raw < 500 && raw !== 402) type = "invalid_request_error"
@@ -235,7 +280,7 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   } else if (code === "NO_PUBLIC_ID") {
     status = 502
     type = "upstream_error"
-  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED" || code === "TASK_EMPTY" || code === "SUBMIT_TIMEOUT") {
+  } else if (code === "TASK_TIMEOUT" || code === "TASK_FAILED" || code === "TASK_EMPTY" || code === "SUBMIT_TIMEOUT" || code === "TASK_PENDING") {
     // 任务已经提交（堆豆已经扣了）/建单超时可能已提交，绝不能给个让宿主重试的状态码
     status = 504
     type = "upstream_error"
@@ -268,7 +313,7 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   if (status === 429 && type === "upstream_error") type = "rate_limit_error"
   // 402 是天然欠费语义（creditExhausted 也认 402），必须与 429 额度耗尽同样打 credit 标记，
   // 否则宿主收不到 credit=exhausted、账号额度卡片不更新（audit-141 P3-7）。
-  const quota = status === 402 || (status === 429 && (QUOTA_CODES.has(code) || CREDIT_WORDS.test(message) || creditExhausted(design?.payload, 0)))
+  const quota = status === 402 || (status === 429 && (QUOTA_CODES.has(code) || (CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message)) || creditExhausted(design?.payload, 0)))
   const body = { error: { type, code, message } }
   // 上传/建单失败时站点可能已留孤儿素材（无删除端点）：把 orphanFileId(s) 暴露给宿主，
   // 否则清理信息只挂在 payload 里被整体丢弃，永远到不了日志/agent（audit-147 P3-1）。
@@ -277,11 +322,14 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
     ? payload.orphanFileIds
     : payload?.orphanFileId ? [payload.orphanFileId] : null
   if (orphans) body.error.orphan_file_ids = orphans
+  // 任务已提交后失败：把 publicId 透给宿主/agent，便于去站点核对产物，而不是只看到一个故障码。
+  if (payload?.publicId) body.error.task_id = String(payload.publicId)
   if (quota) {
     body.error.message = `堆友额度不足：${message}（余额不足，请充值或明天再试）`
     body.error.credit = "exhausted"
   }
   const headers = { "content-type": "application/json" }
+  // O9: every 429 carries retry-after (quota-exhausted hosts stop via credit=exhausted, not via a missing header).
   if (status === 429) headers["retry-after"] = "60"
   // 网络/超时不是账号问题，标 kept 免得宿主把账号摘掉
   if (status === 503) headers["x-magpie-sign-in"] = "kept"
@@ -298,4 +346,36 @@ export function isSignInError(error) {
 /** 模型级错误不算账号问题：用量卡片保持登录态。 */
 export function isModelLevelError(error) {
   return error instanceof DesignError && MODEL_CODES.has(String(error.code ?? ""))
+}
+
+/**
+ * chat 路径的错误响应：与 errorResponse 共用同一套语义（单一错误 IR，audit-24 D23）。
+ * credit:false 给「通道级 token 限流」用：文案带 quota 但余额没耗尽，打了会让宿主误判欠费。
+ */
+export function chatErrorResponse(status, message, { quota = false, credit = null } = {}) {
+  const code = status === 401 ? "sign_in_required"
+    : status === 403 ? "model_forbidden"
+      : status === 404 ? "model_not_found"
+        : status === 400 ? "invalid_request"
+          : status === 429 ? "rate_limited"
+            : status === 402 ? "insufficient_quota"
+              : "upstream_error"
+  const type = status === 401 ? "authentication_error"
+    : status === 403 ? "permission_error"
+      : status === 404 ? "model_not_found"
+        : status === 400 ? "invalid_request_error"
+          : status === 429 ? "rate_limit_error"
+            : status === 402 ? "insufficient_quota"
+              : "upstream_error"
+  const quotaHit = credit === false
+    ? status === 402
+    : status === 402 || (status === 429 && (quota || (CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message))))
+  const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
+  const headers = { "content-type": "application/json" }
+  if (status === 403) headers["x-magpie-sign-in"] = "kept"
+  if (status === 429) headers["retry-after"] = "60"
+  if (status >= 500) headers["x-magpie-sign-in"] = "kept"
+  const error = { type, code, message: text }
+  if (quotaHit) error.credit = "exhausted"
+  return new Response(JSON.stringify({ error }), { status, headers })
 }

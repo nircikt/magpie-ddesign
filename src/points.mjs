@@ -9,8 +9,9 @@
 // finishTask 是幂等的：已经领过的任务返回 { givePoint:false, pointCount:N }。
 // 所以"全部领取"可以放心重复点。
 
+import { createHash } from "node:crypto"
 import { API, DAILY_CHECKIN_ACTION } from "./context.mjs"
-import { request, DesignError } from "./http.mjs"
+import { request, DesignError, isSignInError as httpIsSignInError } from "./http.mjs"
 
 /** O4 不编造数据：只认有限 number 与非空白数字串；null/bool/数组/空白串一律 null。
  *  Number("   ")=0、Number(true)=1、Number([])=0、Number([5])=5 都会把病态形状伪装成
@@ -152,7 +153,7 @@ export async function readRecords(credential, { pageNo = 1, pageSize = 20, signa
     actionType: String(item?.actionType ?? ""),
     desc: String(item?.actionTypeDesc ?? item?.model ?? ""),
     model: item?.model ?? null,
-    createdAt: item?.gmtCreate ?? null,
+    createdAt: item?.gmtCreate ?? item?.createdAt ?? item?.createTime ?? null,
     // 站点真实字段是 gmtExpiredlid（历史拼写）；兼容 gmtExpired/gmtExpire 防上游改名后到期日恒 null
     expiresAt: item?.gmtExpiredlid ?? item?.gmtExpired ?? item?.gmtExpire ?? null,
   }))
@@ -160,15 +161,37 @@ export async function readRecords(credential, { pageNo = 1, pageSize = 20, signa
 
 /** listPointRecord 在部分账号上被站点下线；queryPointRecords 是当前页面使用的新端点。
  *  逐个试、只吞「接口不存在」，登录失效/限流/网络错误继续上抛，不把失败伪装成空流水。 */
+// 端点记忆：哪个端点在这个账号上可用就记住，下次直接用；404 的端点 10 分钟内不再试（audit-24 D9）。
+const RECORDS_ENDPOINT_TTL_MS = 10 * 60_000
+const recordsEndpoint = new Map()
+
+function recordsKey(credential) {
+  const cookie = String(credential?.cookie ?? "")
+  return cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
+}
+
 async function readRecordsFirstAvailable(credential, options) {
+  const key = recordsKey(credential)
+  const remembered = recordsEndpoint.get(key)
+  const paths = [API.recordsV2, API.records]
+  const fresh = remembered && Date.now() - remembered.at < RECORDS_ENDPOINT_TTL_MS ? remembered : null
+  const ordered = fresh?.path
+    ? [fresh.path, ...paths.filter((path) => path !== fresh.path)]
+    : fresh?.missing
+      ? [...paths.filter((path) => path !== fresh.missing), fresh.missing]
+      : paths
   const errors = []
-  for (const path of [API.recordsV2, API.records]) {
+  for (const path of ordered) {
     try {
-      return await request(credential, path, { method: "POST", body: { pageNo: options.pageNo, pageSize: options.pageSize }, signal: options.signal, retries: 0 })
+      const data = await request(credential, path, { method: "POST", body: { pageNo: options.pageNo, pageSize: options.pageSize }, signal: options.signal, retries: 0 })
+      recordsEndpoint.set(key, { path, at: Date.now() })
+      return data
     } catch (error) {
       const code = String(error?.code ?? "")
       const status = Number(error?.status ?? 0)
       if (isSignInError(error) || code === "ABORTED" || code === "QUOTA_LIMIT" || status === 429) throw error
+      // 记住「这个端点不存在」，短期内把它排到最后，不重复撞 404。
+      if (status === 404) recordsEndpoint.set(key, { missing: path, at: Date.now() })
       errors.push(error)
     }
   }
@@ -178,9 +201,9 @@ async function readRecordsFirstAvailable(credential, options) {
 }
 
 function isSignInError(error) {
-  return String(error?.code ?? "") === "SIGN_IN_REQUIRED" || Number(error?.status ?? 0) === 401
+  return httpIsSignInError(error) || String(error?.code ?? "") === "SIGN_IN_REQUIRED" || Number(error?.status ?? 0) === 401
 }
 
-export async function readUser(credential, { signal } = {}) {
-  return request(credential, API.user, { signal })
+export async function readUser(credential, { signal, timeoutMs, retries } = {}) {
+  return request(credential, API.user, { signal, ...(timeoutMs != null ? { timeoutMs } : {}), ...(retries != null ? { retries } : {}) })
 }

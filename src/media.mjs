@@ -3,8 +3,8 @@
 
 import { createHash } from "node:crypto"
 import { API } from "./context.mjs"
-import { DesignError, request } from "./http.mjs"
-import { MEDIA_BY_API_ID, MEDIA_MODELS } from "./models.mjs"
+import { DesignError, request, isAbortError, isSignInError } from "./http.mjs"
+import { MEDIA_BY_API_ID, MEDIA_MODELS, bareModelName } from "./models.mjs"
 
 export const IMAGE_RATIOS = ["16_9", "4_3", "3_2", "1_1", "2_3", "3_4", "9_16"]
 
@@ -126,37 +126,72 @@ export async function listMediaModels(credential, { signal } = {}) {
 
 // 目录是每张生成图都要用到的前置请求，缓存 5 分钟：连续出图不再每次多打一次全量目录。
 const DIRECTORY_TTL_MS = 5 * 60_000
+const DIRECTORY_FAIL_TTL_MS = 30_000
+const CACHE_MAX_ENTRIES = 32
 const directoryCache = new Map()
 // 并发同 cookie 出图共享同一个在途目录请求，避免缓存写入前各打一次全量目录（audit-147 P3-5）。
 const directoryInflight = new Map()
 
-export async function mediaDirectory(credential, { signal, force = false } = {}) {
-  // 全 cookie 指纹做键：尾 32 字符碰撞的两个账号不能共用目录缓存。
-  const cookie = String(credential?.cookie ?? "")
-  const key = cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
-  const hit = directoryCache.get(key)
-  if (!force && hit && Date.now() - hit.at < DIRECTORY_TTL_MS) return hit.value
-  if (!force && directoryInflight.has(key)) return directoryInflight.get(key)
-  const promise = (async () => {
-    const value = await listMediaModels(credential, { signal })
-    directoryCache.set(key, { at: Date.now(), value })
-    return value
-  })()
-  directoryInflight.set(key, promise)
-  try {
-    return await promise
-  } finally {
-    directoryInflight.delete(key)
-  }
+/** 有界缓存：多账号长跑不能让 Map 无限增长（audit-24 D22）。 */
+export function cacheSet(map, key, value, max = CACHE_MAX_ENTRIES) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > max) map.delete(map.keys().next().value)
 }
 
-/** 在厂商 allowedValues 里挑合法值；列表为空 = 厂商没限制，原样放行。 */
-export function pickAllowed(allowed, wanted, fallback) {
-  const list = Array.isArray(allowed) ? allowed.filter((item) => item != null && item !== "") : []
-  if (!list.length) return wanted ?? fallback
-  const text = String(wanted ?? "")
-  if (list.includes(text)) return text
-  return list.includes(fallback) ? fallback : list[0]
+/** 等待共享 promise，但自己的取消只影响自己：不写失败缓存、不取消发起方的上游请求。 */
+export function raceSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new DesignError("请求已取消", { code: "ABORTED" }))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new DesignError("请求已取消", { code: "ABORTED" }))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
+
+export function cookieKeyOf(credential) {
+  const cookie = String(credential?.cookie ?? "")
+  return cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
+}
+
+export async function mediaDirectory(credential, { signal, force = false } = {}) {
+  // 全 cookie 指纹做键：尾 32 字符碰撞的两个账号不能共用目录缓存。
+  const key = cookieKeyOf(credential)
+  const hit = directoryCache.get(key)
+  if (!force && hit) {
+    const ttl = hit.ok ? DIRECTORY_TTL_MS : DIRECTORY_FAIL_TTL_MS
+    if (Date.now() - hit.at < ttl) {
+      if (hit.ok) return hit.value
+      throw hit.error
+    }
+  }
+  if (!force && directoryInflight.has(key)) return raceSignal(directoryInflight.get(key).promise, signal)
+  // 发起方用独立 controller：搭车方取消不会毒化共享请求（audit-24 D7）。
+  const controller = new AbortController()
+  const entry = { controller, promise: null }
+  const onInitiatorAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener("abort", onInitiatorAbort, { once: true })
+  entry.promise = (async () => {
+    try {
+      const value = await listMediaModels(credential, { signal: controller.signal })
+      cacheSet(directoryCache, key, { at: Date.now(), ok: true, value })
+      return value
+    } catch (error) {
+      // 取消不算目录失败：不写失败缓存，下一次重新发起。
+      if (!isAbortError(error)) cacheSet(directoryCache, key, { at: Date.now(), ok: false, error })
+      throw error
+    } finally {
+      signal?.removeEventListener("abort", onInitiatorAbort)
+      if (directoryInflight.get(key) === entry) directoryInflight.delete(key)
+    }
+  })()
+  directoryInflight.set(key, entry)
+  return raceSignal(entry.promise, signal)
 }
 
 /** 比例：在合法值里找与目标比例最接近的那个。 */
@@ -207,17 +242,12 @@ export function pickClarity(allowed, wanted) {
 export function pickCount(allowed, wanted) {
   const list = (Array.isArray(allowed) ? allowed : []).map(Number).filter((n) => Number.isFinite(n) && n > 0)
   // NFKC 归一全角数字 "２"→2，否则 Number=NaN 静默落 1 少给张数（audit-133）
-  const value = Math.max(1, Number(String(wanted ?? "").normalize("NFKC")) || 1)
+  // 向下取整再夹：2.7 张绝不能向上取成 3 张（多一张就多扣一份钱，audit-24 D10）
+  const value = Math.max(1, Math.floor(Number(String(wanted ?? "").normalize("NFKC")) || 1))
   if (!list.length) return Math.min(4, value)
   if (list.includes(value)) return value
-  return list.reduce((best, item) => {
-    const delta = Math.abs(item - value)
-    const bestDelta = Math.abs(best - value)
-    if (delta < bestDelta) return item
-    // 平局取小的：多一张就多一份钱，宁可少给不要多扣。
-    if (delta === bestDelta && item < best) return item
-    return best
-  }, list[0])
+  const lower = list.filter((item) => item <= value)
+  return lower.length ? Math.max(...lower) : Math.min(...list)
 }
 
 /** 时长：夹到厂商允许的集合里，取不超过目标的最大值。 */
@@ -239,6 +269,54 @@ export function findMediaModel(groups, apiId) {
   return null
 }
 
+/** 从目录条目里取上传规则（image/video 各自的 formats / maxSizeMb / maxCount）。 */
+export function uploadRulesOf(modelMeta) {
+  const raw = modelMeta?.modelConstraints ?? modelMeta?.modelConstraint
+  let parsed = typeof raw === "string" ? safeParse(raw) : raw
+  // 站点给的是 JSON 串（或已解析的数组/单对象）：统一成条目列表，再收集全部 image/video 规则。
+  if (parsed && !Array.isArray(parsed) && typeof parsed === "object" && (parsed.videoGenConstraint || parsed.imageGenConstraint)) parsed = [parsed]
+  const list = Array.isArray(parsed) ? parsed : [parsed]
+  const rules = []
+  for (const item of list) {
+    const entry = typeof item === "string" ? safeParse(item) : item
+    for (const key of ["videoGenConstraint", "imageGenConstraint"]) {
+      const found = entry?.[key]?.refUploadConfig?.uploadRules
+      if (Array.isArray(found)) rules.push(...found)
+    }
+  }
+  return rules
+}
+
+/** 多规则取最严（最小上限），避免按宽松规则传上去、按严格规则被拒留下孤儿素材。 */
+export function uploadLimitsOf(modelMeta) {
+  const rules = uploadRulesOf(modelMeta)
+  const pick = (kind) => {
+    let formats = null
+    let maxSizeMb = null
+    let maxCount = null
+    for (const rule of rules) {
+      const cfg = kind === "video" ? rule?.uploadVideoConfig : rule?.uploadImageConfig
+      if (!cfg) continue
+      if (Array.isArray(cfg.formats) && cfg.formats.length) {
+        formats = [...new Set([...(formats ?? []), ...cfg.formats.map((f) => String(f).toLowerCase())])]
+      }
+      const size = Number(cfg.maxSizeMb)
+      if (Number.isFinite(size) && size > 0) maxSizeMb = maxSizeMb == null ? size : Math.min(maxSizeMb, size)
+      const count = Number(cfg.maxCount)
+      if (Number.isFinite(count) && count >= 0) maxCount = maxCount == null ? count : Math.min(maxCount, count)
+    }
+    return { formats, maxSizeMb, maxCount }
+  }
+  return { image: pick("image"), video: pick("video") }
+}
+
+/** 生成前的上传约束：目录拿不到就返回 null（回退全局白名单，不阻塞生成）。 */
+export async function mediaUploadLimits(credential, apiId, { signal } = {}) {
+  const groups = await mediaDirectory(credential, { signal }).catch(() => null)
+  const meta = groups ? findMediaModel(groups, apiId) : null
+  return meta ? uploadLimitsOf(meta) : null
+}
+
 /** 目录拿不到尺寸表时的兜底：按清晰度基准 + 比例推算，保证 width/height 与 clarity 不打架。 */
 export function estimateSize(clarity, ratio) {
   const base = { "480P": 854, "720P": 1280, "768P": 1366, "1080P": 1920, "1K": 1024, "2K": 2048, "4K": 4096 }[String(clarity ?? "").toUpperCase()]
@@ -257,7 +335,7 @@ export function estimateSize(clarity, ratio) {
 export function specOf(apiId, modelName) {
   // 与 modelKnown/apiIdOf 同款剥「· 免费N次」（含全角数字）：不剥的话全角/多位数后缀名
   // 精确与前缀匹配全落空，双变体 apiId 兜底首条=V2V，7 条免费 I2V 被误判（audit-115 P2-1）
-  const wanted = String(modelName ?? "").replace(/^[^/]*\//, "").split("::")[0].replace(/\s*·\s*免费[0-9０-９]+次\s*$/, "")
+  const wanted = bareModelName(String(modelName ?? "").replace(/^[^/]*\//, ""))
   if (wanted) {
     const byId = MEDIA_MODELS.find((item) => item.id === wanted)
     if (byId) return byId
@@ -447,16 +525,36 @@ export async function taskDetail(credential, publicId, { signal } = {}) {
 export async function waitForTask(credential, publicId, { intervalMs = 2500, timeoutMs = 600_000, signal } = {}) {
   if (!publicId) throw new DesignError("没有任务 id，无法等待生成结果", { code: "NO_PUBLIC_ID", status: 502 })
   const started = Date.now()
+  let wait = intervalMs
+  let transient = 0
   for (;;) {
     if (signal?.aborted) throw new DesignError("生成任务已取消", { code: "ABORTED" })
-    const task = await taskDetail(credential, publicId, { signal })
+    let task
+    try {
+      task = await taskDetail(credential, publicId, { signal })
+      transient = 0
+    } catch (error) {
+      // 登录失效/取消是终局；其余瞬时故障在预算内重试。
+      // 任务已提交、堆豆已扣：一次轮询抖动不能变成可重试 503 让宿主整单重发（audit-24 D1）。
+      if (isAbortError(error) || isSignInError(error)) throw error
+      transient += 1
+      if (transient > 5 || Date.now() - started > timeoutMs) {
+        throw new DesignError(`生成任务状态查询失败，任务可能仍在进行：${publicId}（请到站点生成历史核对，勿直接重试）`, {
+          code: "TASK_PENDING", status: 504, payload: { publicId, cause: String(error?.code ?? error?.message ?? "") },
+        })
+      }
+      await abortableSleep(Math.min(wait, 5000), signal)
+      continue
+    }
     if (task.done) {
       if (!task.works.length) throw new DesignError("生成完成但没有产物", { code: "TASK_EMPTY", payload: task })
       return task
     }
     if (task.failed) throw new DesignError(`生成失败：${publicId}`, { code: "TASK_FAILED", payload: task })
     if (Date.now() - started > timeoutMs) throw new DesignError(`生成超时：${publicId}`, { code: "TASK_TIMEOUT", payload: task })
-    await abortableSleep(intervalMs, signal)
+    await abortableSleep(wait, signal)
+    // 退避：长任务不再每 2.5s 打一次详情（15 分钟约 300 次降到约 100 次）。
+    wait = Math.min(10_000, Math.round(wait * 1.5))
   }
 }
 

@@ -1,0 +1,64 @@
+name: Plugin check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      # 插件零 node_modules 依赖：不需要 npm install。
+      - name: Run tests
+        shell: bash
+        run: node --test tests/*.test.mjs
+
+      - name: Project check
+        shell: bash
+        run: node scripts/check.mjs
+
+      - name: Encoding scan
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const cp = require('node:child_process')
+          const files = cp.execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const problems = []
+          const replacement = String.fromCodePoint(0xFFFD)
+          const control = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+          for (const file of files) {
+            let stat
+            try { stat = fs.statSync(file) } catch { continue }
+            if (!stat.isFile()) continue
+            const buf = fs.readFileSync(file)
+            if (buf.includes(0)) continue
+            buf.toString('utf8').split(/\r?\n/).forEach((line, index) => {
+              if (line.includes(replacement)) problems.push(file + ':' + (index + 1) + ': U+FFFD')
+              const hit = line.match(control)
+              if (hit) problems.push(file + ':' + (index + 1) + ': U+' + hit[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0'))
+            })
+          }
+          if (problems.length) {
+            console.error('Invalid characters:')
+            for (const problem of problems.slice(0, 200)) console.error(problem)
+            process.exit(1)
+          }
+          console.log('Encoding scan passed: ' + files.length + ' tracked files')
+          NODE

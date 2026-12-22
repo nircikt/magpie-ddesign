@@ -8,6 +8,7 @@
 
 import { spawn } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { get as httpGet } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LOGIN_URL } from "./context.mjs"
@@ -55,12 +56,34 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/** CDP 调试端口是本机回环：必须直连，不能走宿主固化的系统代理（audit-24 D16）。 */
+function loopbackJson(port, path, signal, timeoutMs = 5_000) {
+  return new Promise((resolve, reject) => {
+    const req = httpGet({ host: "127.0.0.1", port, path, timeout: timeoutMs }, (res) => {
+      let text = ""
+      res.setEncoding("utf8")
+      res.on("data", (chunk) => {
+        text += chunk
+        if (text.length > 1024 * 1024) { req.destroy(); reject(new Error("CDP 响应过大")) }
+      })
+      res.on("end", () => { try { resolve(JSON.parse(text)) } catch (error) { reject(error) } })
+      res.on("error", reject)
+    })
+    req.on("timeout", () => { req.destroy(); reject(new Error("CDP /json 超时")) })
+    req.on("error", reject)
+    if (signal) {
+      if (signal.aborted) { req.destroy(); reject(new Error("登录已取消")); return }
+      const onAbort = () => { req.destroy(); reject(new Error("登录已取消")) }
+      signal.addEventListener("abort", onAbort, { once: true })
+      req.on("close", () => signal.removeEventListener("abort", onAbort))
+    }
+  })
+}
+
 async function readCookies(port, signal) {
   // /json 也要超时 + 可取消：调试端口接受连接但不响应时，裸 fetch 会让登录循环永久停摆，
   // 用户取消无效、finally 不执行、浏览器窗口与临时 profile 泄漏（audit-109 P2-4）
-  const guard = AbortSignal.timeout(5_000)
-  const combined = signal ? AbortSignal.any([guard, signal]) : guard
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: combined })).json()
+  const targets = await loopbackJson(port, "/json", signal)
   const page = targets.find((target) => target.type === "page" && String(target.url).includes("d.design")) ?? targets.find((target) => target.type === "page")
   if (!page) return null
   const socket = new WebSocket(page.webSocketDebuggerUrl)
@@ -85,10 +108,20 @@ async function readCookies(port, signal) {
       })
       socket.send(JSON.stringify({ id: 1, method: "Network.getAllCookies" }))
     })
-    const scoped = cookies.filter((cookie) => String(cookie.domain).includes("d.design"))
+    const now = Date.now() / 1000
+    const scoped = cookies.filter((cookie) => String(cookie.domain).includes("d.design") && !(Number(cookie.expires) > 0 && Number(cookie.expires) < now))
     if (scoped.length === 0) return null
-    const cookie = scoped.map((item) => `${item.name}=${item.value}`).join("; ")
-    const csrf = scoped.find((item) => item.name === "XSRF-TOKEN")?.value ?? ""
+    // Dedupe by name: the more specific (longer) domain wins, so .d.design and host-only duplicates do not overwrite each other.
+    const byName = new Map()
+    for (const item of scoped) {
+      const prev = byName.get(item.name)
+      const rank = String(item.domain ?? "").replace(/^\./, "").length
+      const prevRank = prev ? String(prev.domain ?? "").replace(/^\./, "").length : -1
+      if (!prev || rank >= prevRank) byName.set(item.name, item)
+    }
+    const picked = [...byName.values()]
+    const cookie = picked.map((item) => `${item.name}=${item.value}`).join("; ")
+    const csrf = picked.find((item) => item.name === "XSRF-TOKEN")?.value ?? ""
     return { cookie, csrf }
   } finally {
     socket.close()
@@ -162,6 +195,9 @@ export async function browserLogin({
           await sleep(400)
         }
       }
+      if (existsSync(profile) && process.env.DDESIGN_DEBUG === "1") {
+        console.error("[ddesign-debug] 临时 profile 清理失败，可手动删除:", profile)
+      }
     })()
     return closing
   }
@@ -189,17 +225,26 @@ export async function browserLogin({
     const loginDeadline = Date.now() + timeoutMs
     let lastError = ""
     let waitMs = 1000
+    let lastCookie = ""
+    let lastVerifyAt = 0
     while (Date.now() < loginDeadline) {
       if (signal?.aborted) return { type: "failed", error: "登录已取消" }
       if (child.exitCode !== null) return { type: "failed", error: lastError || "浏览器窗口被关掉了，重新点一次登录。" }
       try {
         const cookies = await readCookies(port, signal)
         if (cookies) {
-          const verification = await verify(cookies, { signal })
-          if (verification?.ok) {
-            return { type: "success", cookie: cookies.cookie, csrf: cookies.csrf, account: verification.account ?? null }
+          // 匿名期 Cookie 不变就不重复打站点校验：变了或距上次校验 ≥10s 才 verify（audit-24 D26）。
+          const changed = cookies.cookie !== lastCookie
+          const due = Date.now() - lastVerifyAt >= 10_000
+          if (changed || due) {
+            lastCookie = cookies.cookie
+            lastVerifyAt = Date.now()
+            const verification = await verify(cookies, { signal })
+            if (verification?.ok) {
+              return { type: "success", cookie: cookies.cookie, csrf: cookies.csrf, account: verification.account ?? null }
+            }
+            lastError = String(verification?.error ?? "")
           }
-          lastError = String(verification?.error ?? "")
         }
       } catch (error) {
         lastError = String(error?.message ?? error)

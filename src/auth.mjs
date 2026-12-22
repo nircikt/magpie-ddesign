@@ -7,12 +7,12 @@
 import { createHash } from "node:crypto"
 import { ACTIVITY_URL, AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
-import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, CREDIT_WORDS } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, CREDIT_WORDS, RATE_LIMIT_SIGNALS, chatErrorResponse, isAbortError } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { claimAll, claimDaily, readBalance, readExpiring, readRecent, readRecords, readTasks, readUser } from "./points.mjs"
-import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf } from "./models.mjs"
+import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf, bareModelName } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
-import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask } from "./media.mjs"
+import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask, mediaUploadLimits, cookieKeyOf, cacheSet, raceSignal } from "./media.mjs"
 import { fetcherOf, withFetcher } from "./fetch-impl.mjs"
 import { sniffExt, uploadAssets } from "./asset.mjs"
 
@@ -20,7 +20,8 @@ export async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
   const credential = { cookie: cookies.cookie, csrf: cookies.csrf }
   credential.fetcher = typeof fetcher === "function" ? fetcher : null
   try {
-    const user = await readUser(credential, { signal })
+    // 登录校验限时：卡片「验证中」不能挂 30s×2；只读 GET 用短超时、不重试（audit-24 D26）。
+    const user = await readUser(credential, { signal, timeoutMs: 10_000, retries: 0 })
     if (!user?.userId) return { ok: false, error: "登录成功但没读到账号信息，请重试一次" }
     // 余额接口只是热身：它的瞬时 500/超时不该把已验证的登录判失败（粘贴 Cookie 路径根本不读余额）。
     // 只有登录态错误才上抛，其余最坏努力忽略，两条登录路径口径一致（audit-141 P3-4）。
@@ -35,7 +36,7 @@ export async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
 function successFromUser(cookies, user) {
   const accountId = accountIdOf(user, cookies.cookie)
   if (!accountId) return null
-  const username = String(user?.username ?? user?.nickName ?? accountId)
+  const username = String(user?.username || user?.nickName || accountId)
   // 凭据必须放顶层 key（宿主据此生成可移除的密钥卡片）；type 最后写，防被 recordOf 覆盖
   return {
     accountId,
@@ -107,6 +108,8 @@ function planOf(teamId, user) {
 const USAGE_OK_TTL_MS = 60_000
 const USAGE_FAIL_TTL_MS = 5_000
 const usageCache = new Map()
+// 卡片刷新/动作后刷新/宿主轮询会并发打同一账号：单飞合并，避免 6 端点 ×N 倍请求（audit-24 D24）。
+const usageInflight = new Map()
 const SPEND_WINDOW_DAYS = 30
 
 function localDateKey(date = new Date()) {
@@ -121,12 +124,17 @@ function recordTime(record) {
   return Number.isFinite(value) ? value : null
 }
 
-/** 流水里的正数是发放，负数是消费；只展示花钱，不把签到/任务奖励算成「已用」。 */
+/** 流水里的正数是发放，负数是消费；只展示花钱，不把签到/任务奖励算成「已用」。
+ *  过期扣减（POINT_EXPIRE_DEDUCT / desc 含「过期」）不是消费：算进「已花」会让用户以为
+ *  今天花钱买模型，实际是没用的堆豆被清零（audit-24 D2，本账号实测每天一条 -80）。 */
+const EXPIRE_ACTION = /EXPIRE|DEDUCT|过期|失效|作废/i
+
 function spendSummary(records) {
   const today = localDateKey()
   const cutoff = Date.now() - SPEND_WINDOW_DAYS * 24 * 3600_000
   let todaySpend = 0
   let windowSpend = 0
+  let expired = 0
   let lastSpend = null
   const recent = []
   for (const record of Array.isArray(records) ? records : []) {
@@ -134,17 +142,25 @@ function spendSummary(records) {
     const cost = Number(record?.costPoint)
     const amount = count < 0 && Number.isFinite(cost) && cost > 0 ? -cost : count
     if (!Number.isFinite(amount) || amount >= 0) continue
+    const action = String(record?.actionType ?? "")
+    const desc = String(record?.desc ?? "")
+    // Expiry/deduction rows are not spending: tracked separately and excluded from the spent totals.
+    if (EXPIRE_ACTION.test(action) || EXPIRE_ACTION.test(desc)) {
+      const expireTime = recordTime(record)
+      if (expireTime != null && expireTime >= cutoff) expired += Math.abs(amount)
+      continue
+    }
     const time = recordTime(record)
     if (time != null && time < cutoff) continue
     const spent = Math.abs(amount)
     windowSpend += spent
     if (time != null && localDateKey(new Date(time)) === today) todaySpend += spent
     if (time != null && time > Date.now() - 5 * 60_000 && (lastSpend == null || time > lastSpend.at)) {
-      lastSpend = { at: time, amount: spent, desc: String(record?.desc ?? record?.model ?? ""), unit: "堆豆" }
+      lastSpend = { at: time, amount: spent, desc: desc || String(record?.model ?? ""), unit: "堆豆" }
     }
     if (recent.length < 10) recent.push(record)
   }
-  return { todaySpend, windowSpend, lastSpend, recent, windowDays: SPEND_WINDOW_DAYS }
+  return { todaySpend, windowSpend, expired, lastSpend, recent, windowDays: SPEND_WINDOW_DAYS }
 }
 
 function usageCacheKey(credential) {
@@ -158,6 +174,17 @@ function invalidateUsage(credential) {
   if (key) usageCache.delete(key)
 }
 
+// 宿主自动签到与用户点按钮可能同时触发：同账号合并成一次领取，避免重复 POST（audit-24 D24）。
+// 领取是写操作，共享 promise 不带调用方 signal：取消只影响等待方，不把已发出的领取判失败。
+const claimInflight = new Map()
+function claimDailyOnce(credential) {
+  const key = cookieKeyOf(credential)
+  if (claimInflight.has(key)) return claimInflight.get(key)
+  const promise = claimDaily(credential).finally(() => { claimInflight.delete(key) })
+  claimInflight.set(key, promise)
+  return promise
+}
+
 export function usageHook(fetcher = null) {
   return async (getAuth) => {
     const credential = withFetcher(readCredential(await getAuth()), fetcher)
@@ -165,6 +192,9 @@ export function usageHook(fetcher = null) {
     const cacheKey = usageCacheKey(credential)
     const hit = usageCache.get(cacheKey)
     if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_FAIL_TTL_MS)) return hit.value
+    if (usageInflight.has(cacheKey)) return usageInflight.get(cacheKey).promise
+    const entry = { promise: null }
+    entry.promise = (async () => {
     try {
       const [balance, user, tasks, expiring, recent, records] = await Promise.all([
         readBalance(credential),
@@ -198,6 +228,7 @@ export function usageHook(fetcher = null) {
           detail: spend.lastSpend ? `最近：${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount} 堆豆` : `最近 ${spend.windowDays} 天没有扣豆记录`,
           aside: true,
         }] : []),
+        ...(spend.expired > 0 ? [{ name: "过期扣除", display: `近 ${spend.windowDays} 天过期 ${spend.expired} 堆豆（不计入已花）`, aside: true }] : []),
         ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
@@ -207,27 +238,31 @@ export function usageHook(fetcher = null) {
       ]
       const value = {
         plan: planOf(balance.teamId, user),
-        user: String(user?.username ?? balance.userId ?? ""),
+        user: String(user?.username || user?.nickName || balance.userId || ""),
         signIn: "kept",
         windows,
         actions: [
           { id: "checkin", label: "每日签到（80 堆豆）" },
           { id: "claim-all", label: "领取任务与签到奖励" },
           { id: "activity", label: "打开活动页" },
-          { id: "refresh", label: "刷新堆豆" },
-          { id: "spend", label: "查看积分明细" },
+          { id: "spend", label: "积分明细（含刷新堆豆）" },
         ],
         ...(records ? { spending: spend } : {}),
       }
-      usageCache.set(cacheKey, { at: Date.now(), ok: true, value })
+      cacheSet(usageCache, cacheKey, { at: Date.now(), ok: true, value })
       return value
     } catch (error) {
       const value = isSignInError(error)
         ? { error: "堆友登录已失效，请重新登录", signIn: "expired" }
         : { error: String(error?.message ?? error) }
-      usageCache.set(cacheKey, { at: Date.now(), ok: false, value })
+      cacheSet(usageCache, cacheKey, { at: Date.now(), ok: false, value })
       return value
+    } finally {
+      if (usageInflight.get(cacheKey) === entry) usageInflight.delete(cacheKey)
     }
+    })()
+    usageInflight.set(cacheKey, entry)
+    return entry.promise
   }
 }
 
@@ -283,7 +318,7 @@ export function refSourcesOf(body) {
 /** 模型名是不是本站认识的：表内展示名、表内 apiId（可能自带 `/`）、站点自己的 32 位 publicId，
  *  或带「· 免费N次」后缀的展示名（与 specOf 的名字解析对齐，audit-109 P3-10）。 */
 export function modelKnown(modelId) {
-  const raw = String(modelId ?? "").split("::")[0].replace(/\s*·\s*免费[0-9０-９]+次\s*$/, "")
+  const raw = bareModelName(modelId)
   if (!raw) return false
   const hit = (value) => MEDIA_BY_ID.has(value) || MEDIA_BY_API_ID.has(value) || TEXT_BY_API_ID.has(value)
   if (hit(raw)) return true
@@ -412,7 +447,13 @@ async function handleImage(credential, init) {
   const sources = [...images, ...fileSources]
   // 先把纯参数校验跑完再上传：prompt 超长/参考图超限的请求不该先把素材传到站点。
   checkImageInput({ apiId, model: body.model, prompt: body.prompt, refCount: sources.length })
-  const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal, accept: "image" }) : []
+  // 站点每模型自己的上传规则（格式/体积/张数）：上传前拦，避免先传后拒留孤儿（audit-24 D11/O2）。
+  const limits = await mediaUploadLimits(credential, apiId, { signal: init?.signal })
+  const imageCap = limits?.image?.maxCount
+  if (Number.isFinite(imageCap) && sources.length > imageCap) {
+    throw new DesignError(`这个模型最多 ${imageCap} 张参考图，收到 ${sources.length} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  const refs = sources.length ? await uploadAssets(credential, sources, { prefix: "ref", signal: init?.signal, accept: "image", limits }) : []
   const task = await createImage(credential, {
     apiId,
     model: String(body.model ?? ""),
@@ -467,10 +508,20 @@ async function handleVideo(credential, init) {
     hasFirstFrame: Boolean(firstSource),
     hasLastFrame: Boolean(lastSource),
   })
-  const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal, accept: "image" }) : []
-  const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal, accept: "image" }) : []
-  const imageUploads = imageRest.length || fileRest.length ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal, accept: "image" }) : []
-  const videoUploads = videoList.length ? await uploadAssets(credential, videoList, { prefix: "ref-video", signal: init?.signal, accept: "video" }) : []
+  const limits = await mediaUploadLimits(credential, apiId, { signal: init?.signal })
+  const imageCap = limits?.image?.maxCount
+  const videoCap = limits?.video?.maxCount
+  const imageTotal = imageRest.length + fileRest.length
+  if (Number.isFinite(imageCap) && imageTotal > imageCap) {
+    throw new DesignError(`这个模型最多 ${imageCap} 张参考图，收到 ${imageTotal} 张`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  if (Number.isFinite(videoCap) && videoList.length > videoCap) {
+    throw new DesignError(`这个模型最多 ${videoCap} 个参考视频，收到 ${videoList.length} 个`, { code: "TOO_MANY_REFERENCES", status: 400 })
+  }
+  const [first] = firstSource ? await uploadAssets(credential, [firstSource], { prefix: "first-frame", signal: init?.signal, accept: "image", limits }) : []
+  const [last] = lastSource ? await uploadAssets(credential, [lastSource], { prefix: "last-frame", signal: init?.signal, accept: "image", limits }) : []
+  const imageUploads = imageTotal ? await uploadAssets(credential, [...imageRest, ...fileRest], { prefix: "ref", signal: init?.signal, accept: "image", limits }) : []
+  const videoUploads = videoList.length ? await uploadAssets(credential, videoList, { prefix: "ref-video", signal: init?.signal, accept: "video", limits }) : []
   const imageRefs = imageUploads.map((item) => item.fileId)
   const videoRefs = videoUploads.map((item) => item.fileId)
   const task = await createVideo(credential, {
@@ -515,39 +566,6 @@ export function firstMedia(...candidates) {
   return null
 }
 
-/** 上游的真实失败要给宿主真实状态码，否则插件测试假 ✓、agent 拿到空回复还当成功。 */
-function chatErrorResponse(status, message, { quota = false, credit = null } = {}) {
-  const code = status === 401 ? "sign_in_required"
-    : status === 403 ? "model_forbidden"
-      : status === 404 ? "model_not_found"
-        : status === 400 ? "invalid_request"
-          : status === 429 ? "rate_limited"
-            : "upstream_error"
-  const type = status === 401 ? "authentication_error"
-    : status === 403 ? "permission_error"
-      : status === 404 ? "model_not_found"
-        : status === 400 ? "invalid_request_error"
-          : status === 429 ? "rate_limit_error"
-            : "upstream_error"
-  // 402 是天然欠费语义，与 errorResponse 同口径打 credit 标记（audit-149 A1：chat 路径曾漏 402）；
-  // 共用 CREDIT_WORDS，避免两套映射器词表漂移。
-  // credit:false 给「通道级 token 限流」用：它的文案里带 quota，但账号余额没耗尽，
-  // 打了 credit=exhausted 会让宿主把健康账号判成欠费、排到队尾甚至停掉重试（BUG #535）。
-  const quotaHit = credit === false
-    ? status === 402
-    : status === 402 || (status === 429 && (quota || CREDIT_WORDS.test(message)))
-  const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
-  const headers = { "content-type": "application/json" }
-  // 403 是「这个模型不让你用」，不是登录失效：标 kept 免得宿主把账号摘掉。
-  if (status === 403) headers["x-magpie-sign-in"] = "kept"
-  if (status === 429) headers["retry-after"] = "60"
-  if (status >= 500) headers["x-magpie-sign-in"] = "kept"
-  const error = { type, code, message: text }
-  // 与 errorResponse 同形状：额度耗尽打 credit 标记，宿主据此停重试。
-  if (quotaHit) error.credit = "exhausted"
-  return new Response(JSON.stringify({ error }), { status, headers })
-}
-
 // 上游把真错误塞进 assistant 正文、再把 finish_reason 标成非标准终态时，HTTP 依然是 200：
 // 实测 d.design 的 qwen 通道在 token 配额（TPM）超限时会回
 //   {"choices":[{"delta":{"content":"{\"error\":{…\"code\":\"rate_limit_exceeded\"}}"},"finish_reason":"error_finish"}]}
@@ -557,8 +575,6 @@ const ERROR_FINISH_REASONS = new Set(["error_finish", "error", "network_error", 
 // 可以靠"确有内嵌错误 JSON"之外的语义自证的终态值；其余模糊值必须解析出错误节点才算，
 // 免得把上游某个自定义的正常结束标记误判成错误。
 const STATED_ERROR_REASONS = new Set(["error_finish", "network_error"])
-// 通道级限流（TPM/RPM/token 配额）：等一会儿能恢复，但绝不是堆豆余额耗尽。
-const RATE_LIMIT_SIGNALS = /rate[_ -]?limit|too many requests|quota exceeded|allocated quota|token[_ -]?limit|\btpm\b|\brpm\b|throttl|限流|并发/i
 
 /** content 里内嵌的错误 JSON（上游把错误当正文下发）。认不出返回 null。 */
 function embeddedErrorOf(value) {
@@ -700,15 +716,24 @@ export function readWithIdle(reader, idleMs = STREAM_IDLE_MS) {
 }
 
 /** 非流式整段读取也要防空闲挂死：复用同一个看门狗，逐块读再拼。 */
-async function readTextWithIdle(response, idleMs = STREAM_IDLE_MS) {
+async function readTextWithIdle(response, idleMs = STREAM_IDLE_MS, maxBytes = 4 * 1024 * 1024) {
   if (!response.body) return response.text()
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let text = ""
+  let bytes = 0
   for (;;) {
     const { done, value } = await readWithIdle(reader, idleMs)
     if (done) break
-    if (value) text += decoder.decode(value, { stream: true })
+    if (value) {
+      bytes += value.byteLength ?? 0
+      // 错误体/非流式体也要限量：畸形超大响应不能打爆宿主内存（X1 / audit-24 D12）。
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new DesignError("堆友响应体过大，已中止读取", { code: "BAD_PAYLOAD", status: 502 })
+      }
+      text += decoder.decode(value, { stream: true })
+    }
   }
   return text + decoder.decode()
 }
@@ -749,7 +774,16 @@ function sseFromPayload(chunks, model) {
 export function loaderHook(fetcher = null) {
   return async (getAuth) => {
     const credential = withFetcher(readCredential(await getAuth()), fetcher)
-    if (!credential.cookie) return {}
+    if (!credential.cookie) {
+      // 未登录不能返回空 loader：宿主要拿到显式 401 才会提示重新登录（V3 / audit-24 D6）。
+      return {
+        baseURL: AGENT_BASE,
+        apiKey: "ddesign-cookie",
+        fetch: async () => new Response(JSON.stringify({
+          error: { type: "authentication_error", code: "sign_in_required", message: "堆友未登录，请先在 magpie 里登录堆友账号" },
+        }), { status: 401, headers: { "content-type": "application/json", "x-magpie-sign-in": "expired" } }),
+      }
+    }
     return {
       baseURL: AGENT_BASE,
       apiKey: "ddesign-cookie",
@@ -794,7 +828,8 @@ export function loaderHook(fetcher = null) {
               requestBody = JSON.stringify(parsedBody)
             } catch {}
           }
-          const wantStream = parsedBody?.stream !== false
+          // OpenAI 契约：缺省 stream 即非流式。解析不出 JSON 体时保持旧默认（流式），不误伤透传体。
+          const wantStream = parsedBody ? parsedBody.stream === true : true
           if (wantStream) headers.set("accept", "text/event-stream")
           const response = await fetcherOf(credential)(`${AGENT_BASE}/chat/completions`, {
             method: "POST",
@@ -803,10 +838,11 @@ export function loaderHook(fetcher = null) {
             signal: init?.signal,
           })
           if (response.status === 401) {
+            await response.body?.cancel?.().catch(() => {})
             return chatErrorResponse(401, "堆友登录已失效，请在 magpie 里重新登录。")
           }
           if (!response.ok) {
-            const detail = await response.text().catch(() => "")
+            const detail = await readTextWithIdle(response, 15_000).catch(() => "")
             return chatErrorResponse(response.status, `堆友返回 ${response.status}${detail ? `：${String(detail).slice(0, 300)}` : ""}`)
           }
           // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
@@ -854,6 +890,11 @@ export function loaderHook(fetcher = null) {
             if (broken) { await reader.cancel().catch(() => {}); return broken }
             const payload = readChatPayload(acc)
             if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
+            // 一直只发 meta/空帧的上游：preview 缓冲无限涨会打爆宿主内存，超过 1MiB 判空回复（audit-24 D21）。
+            if (!sawContent && acc.length > 1024 * 1024) {
+              await reader.cancel().catch(() => {})
+              return chatErrorResponse(502, "堆友只返回了元数据/空帧，没有模型输出，可以重试一次")
+            }
             if (cur.done) { streamDone = true; break }
             cur = await readWithIdle(reader)
           }
@@ -872,6 +913,10 @@ export function loaderHook(fetcher = null) {
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
           })
         } catch (error) {
+          // 用户取消：499 cancelled，不报成上游 502（audit-24 D5）。
+          if (init?.signal?.aborted || isAbortError(error)) {
+            return new Response(JSON.stringify({ error: { type: "cancelled", code: "ABORTED", message: "请求已取消" } }), { status: 499, headers: { "content-type": "application/json" } })
+          }
           if (isSignInError(error)) {
             return new Response(JSON.stringify({ error: { type: "authentication_error", code: "sign_in_required", message: String(error.message) } }), { status: 401, headers: { "content-type": "application/json" } })
           }
@@ -890,7 +935,7 @@ export function actionHook(fetcher = null) {
     if (id === "checkin") {
       invalidateUsage(credential)
       try {
-        const daily = await claimDaily(credential, { signal })
+        const daily = await claimDailyOnce(credential)
         if (daily.state === "claimed") return { message: `签到成功 +${daily.credit} 堆豆` }
         if (daily.state === "already") return { message: "今天已经签到" }
         if (daily.state === "missing") return { message: "当前没有签到活动" }
@@ -917,7 +962,10 @@ export function actionHook(fetcher = null) {
     if (id === "spend") {
       invalidateUsage(credential)
       try {
-        const records = await readRecords(credential, { pageSize: 100, signal })
+        const [records, balance] = await Promise.all([
+          readRecords(credential, { pageSize: 100, signal }),
+          readBalance(credential, { signal }).catch(() => null),
+        ])
         const spend = spendSummary(records)
         const recent = spend.recent.map((record) => {
           const cost = Number(record?.costPoint)
@@ -926,7 +974,7 @@ export function actionHook(fetcher = null) {
           return `${String(record?.createdAt ?? "").slice(5, 16)} ${desc} -${amount}`
         })
         return {
-          message: `今日已花 ${spend.todaySpend} 堆豆，近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆；最近扣豆：${spend.lastSpend ? `${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount}` : "无"}`,
+          message: `今日已花 ${spend.todaySpend} 堆豆，近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆${balance?.amount != null ? `，剩余 ${balance.amount} 堆豆` : ""}${spend.expired > 0 ? `（另有 ${spend.expired} 堆豆过期扣除，不计入已花）` : ""}；最近扣豆：${spend.lastSpend ? `${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount}` : "无"}`,
           recent,
           spending: spend,
         }
@@ -939,7 +987,7 @@ export function actionHook(fetcher = null) {
     if (id === "claim-all") {
       invalidateUsage(credential)
       try {
-        const daily = await claimDaily(credential, { signal })
+        const daily = await claimDailyOnce(credential)
         const rest = await claimAll(credential, { signal, tasks: daily.tasks })
         const credit = daily.credit + rest.credit
         const names = [...(daily.state === "claimed" ? ["每日登录"] : []), ...rest.granted]
@@ -960,7 +1008,7 @@ export function checkinHook(fetcher = null) {
     const credential = withFetcher(readCredential(await getAuth()), fetcher)
     if (!credential.cookie) return { outcome: "failed", message: "堆友未登录" }
     try {
-      const daily = await claimDaily(credential)
+      const daily = await claimDailyOnce(credential)
       let credit = daily.credit
       const names = []
       if (daily.state === "claimed") names.push("每日登录")

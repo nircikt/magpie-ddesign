@@ -1,7 +1,11 @@
 // provider 声明：把可用的文本模型与图片/视频模型一次性注册给 magpie。
 //
 // 只注册实测能调的模型：站点目录里挂着但上游报「模型不存在 / 没有权限 / 已下线」的，
-// 注册了只会让 agent 反复失败。清单见 README 的「暂不可用」一节，上游放开后改 models.mjs 即可。
+// 注册了只会让 agent 反复失败（2026-12-20 对 13 个候选逐个 1-token 复测仍全部不可调）。
+// 清单见 README 的「暂不可用」一节；上游放开后可改 models.mjs，或开 DDESIGN_DISCOVER=1 让插件探测后自动并入。
+//
+// 动态目录（audit-24 O1）：provider.models 会用实时 /models 刷新「已验证可用」模型的元数据
+// （上下文/输出/工具/视觉/推理）并用媒体目录刷新免费次数/VIP/提示词上限；任何失败都回退静态表。
 //
 // 契约（magpie 0.1.5560 实证）：
 //   ① config().provider[id].models[*].modalities 是 { input: [...], output: [...] } 的**类别数组**，
@@ -15,6 +19,9 @@
 
 import { AGENT_BASE, PROVIDER, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
 import { MEDIA_MODELS, TEXT_MODELS } from "./models.mjs"
+import { readCredential } from "./credential.mjs"
+import { withFetcher } from "./fetch-impl.mjs"
+import { liveTextCatalog, enrichTextModels, discoverTextModels, mediaEnrichment } from "./catalog.mjs"
 
 const SDK = "@ai-sdk/openai-compatible"
 
@@ -23,6 +30,11 @@ function promptMaxOf(model) {
   const fallback = model.kind === "image" ? 2000 : 5000
   const value = Number(model.promptMax)
   return Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+/** 展示名：VIP 且没有免费次数的模型加「· VIP」后缀（宿主列表一眼可辨）；id 不变，名字解析会剥后缀。 */
+function displayNameOf(model) {
+  return model.vip && !(model.free > 0) ? `${model.name} · VIP` : model.name
 }
 
 /** 媒体模型能接收的输入类别：视频模型多一类 video（站点视频参考支持上传视频）。 */
@@ -64,7 +76,7 @@ export function configHook() {
     }
     for (const model of MEDIA_MODELS) {
       models[model.id] = {
-        name: model.name,
+        name: displayNameOf(model),
         limit: { context: promptMaxOf(model), output: 1 },
         modalities: mediaModalities(model),
         attachment: true,
@@ -85,10 +97,41 @@ export function configHook() {
   }
 }
 
-export function modelsHook() {
-  return async () => {
+/** 动态刷新：全部 best-effort，任何失败都退回静态表，绝不让模型列表变空。 */
+async function refreshCatalog(fetcher, ctx) {
+  const fallback = { text: textModels(), media: MEDIA_MODELS }
+  try {
+    const auth = typeof ctx?.auth === "function" ? await ctx.auth() : ctx?.auth
+    const credential = withFetcher(readCredential(auth ?? {}), fetcher)
+    if (!credential.cookie) return fallback
+    const [live, mediaMap, discovered] = await Promise.all([
+      liveTextCatalog(credential).catch(() => null),
+      mediaEnrichment(credential).catch(() => new Map()),
+      discoverTextModels(credential).catch(() => []),
+    ])
+    let text = live ? enrichTextModels(live) : textModels()
+    if (Array.isArray(discovered) && discovered.length) text = [...text, ...discovered]
+    const media = MEDIA_MODELS.map((model) => {
+      const extra = mediaMap?.get(model.apiId)
+      if (!extra) return model
+      return {
+        ...model,
+        free: extra.free ?? model.free,
+        vip: extra.vip ?? model.vip,
+        promptMax: extra.promptMax ?? model.promptMax,
+      }
+    })
+    return { text, media }
+  } catch {
+    return fallback
+  }
+}
+
+export function modelsHook(fetcher = null) {
+  return async (_provider, ctx) => {
+    const { text, media } = await refreshCatalog(fetcher, ctx)
     const entries = {}
-    for (const model of textModels()) {
+    for (const model of text) {
       entries[model.apiId] = {
         id: model.apiId,
         name: model.name,
@@ -107,11 +150,11 @@ export function modelsHook() {
         limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },
       }
     }
-    for (const model of MEDIA_MODELS) {
+    for (const model of media) {
       const capabilities = mediaCapabilities(model)
       entries[model.id] = {
         id: model.id,
-        name: model.name,
+        name: displayNameOf(model),
         apiId: model.apiId,
         api: { id: model.apiId, url: AGENT_BASE, npm: SDK },
         status: "active",

@@ -1,5 +1,42 @@
 # 更新记录
 
+## 1.2.0 — 2026-12-22
+
+**全量审计（audit-24：D1–D28 / O1–O10）修复 + 发布工程。** 测试 210 → 223 条，自检 71 项全过。
+
+### 正确性 / 计费安全
+
+- **D1 已提交任务不再误报可重试失败**：`waitForTask` 轮询瞬时故障在预算内重试并退避（2.5s → 10s，长任务约 300 次 → 约 100 次）；持续失败报 `504 TASK_PENDING`，`TASK_TIMEOUT`/`TASK_FAILED`/`TASK_PENDING` 错误体带 `task_id`（publicId）。
+- **D2 过期扣除不再算「已花」**：`spendSummary` 把 `POINT_EXPIRE_DEDUCT` 等过期/失效类负向流水单独记账（`expired`），用量卡片单列「过期扣除」窗口，`spend` 动作同时返回余额与过期额。
+- **D5 用户取消 → 499 cancelled**：`errorResponse` 识别 `AbortError`，chat 路径 `signal.aborted` 优先于上游故障；不再把取消报成 502/503。
+- **D6 未登录 loader 返回显式 401**（`sign_in_required` + `x-magpie-sign-in: expired`），不再返回 `{}`。
+- **D8 `stream` 缺省即非流式**（OpenAI 契约）；解析不出 JSON 体时保持旧默认。
+- **D10 张数向下取整**：`pickCount` 2.7 张 → 2 张，不再四舍五入多扣一张。
+- **D11/O2 按站点每模型上传规则拦截**：从媒体目录 `modelConstraints` 解析 image/video 的 formats / maxSizeMb / maxCount，在 `assetCreate` 之前拒绝不合规素材；`maxCount` 超限在 `checkImageInput`/`checkVideoInput` 之后立即报 `TOO_MANY_REFERENCES`。
+- **D12 读取有界**：`readResponseText` 4MB、`readTextWithIdle` 4MB、参考素材单文件 64MB（流式计数，超限即 cancel），SSE preview 缓冲超 1MiB 判空回复。
+- **D24 错误 IR 单一来源**：`chatErrorResponse` 迁入 `http.mjs` 与 `errorResponse` 共用欠费词表与 `RATE_LIMIT_SIGNALS`；TPM 等通道限流文案带 quota 也不打 `credit: exhausted`；`402` → `insufficient_quota` + `credit: exhausted`；所有 `429` 保留 `retry-after: 60`（O9）。
+- **D24 单飞**：`usageHook` 并发合并；`claimDaily` 同账号合并为一次领取；`mediaDirectory` 失败短 TTL 30s、有界缓存 32 项、发起方独立 controller——搭车方取消不毒化共享请求、不写失败缓存。
+- **D9 流水端点记忆**：`queryPointRecords` 404 后 10 分钟内排到最后，不再每次先撞 404。
+- **D17 csrf 解码**：`metadata.csrf` 与 Cookie 兜底同口径 `decodeURIComponent`（坏转义回退原值）；同名 Cookie 去重保留最后一次值。
+- **D16 CDP 直连**：浏览器登录读 `/json` 改用 `node:http` 回环直连（不走宿主固化代理），Cookie 去重按域更具体者优先、跳过已过期；Cookie 未变时不重复 verify（≥10s 一次）；临时 profile 清理失败在 `DDESIGN_DEBUG=1` 时打日志。
+- **D26 登录校验限时**：`verifyCookie` 的 `readUser` 10s 超时、0 重试，卡片「验证中」不再挂 30s×2。
+- **D19 删除死代码** `pickAllowed`。
+- **D22 缓存有界**：usage/text 目录缓存 `cacheSet` 上限 32 项。
+- **D14 VIP 可辨**：`vip` 且无免费次数的媒体模型展示名带 `· VIP` 后缀（`id` 不变）；`bareModelName` 统一 `apiIdOf` / `specOf` / `modelKnown` 的后缀剥离。
+
+### 动态目录（O1）
+
+- 新增 `src/catalog.mjs`：实时 `/api/agent/v1/models`（10 分钟 TTL / 30s 失败 TTL / 单飞）刷新已验证可用模型的上下文、输出、工具、视觉、推理；媒体目录刷新免费次数、VIP、提示词上限。
+- **D3 结论修正**：对 13 个「目录里挂着但静态表不可用」的模型逐个 1-token 实测，**全部仍不可调**（CE-011 / CE-001 / PL-004），`available:false` 正确，不翻 available。`DDESIGN_DISCOVER=1` 时才做最小 chat 探测并入真回了 choices 的新模型（默认关）。
+- `provider.models` 接收 `options.fetch` 注入的 fetcher；任何失败回退静态表。
+
+### 发布工程（O8 / D20）
+
+- 新增 `scripts/verify-release.mjs`（七项发布门）、`.github/workflows/check.yml`（Node 22 + 24：测试、`scripts/check.mjs`、U+FFFD/控制字符编码扫描）。
+- `package.json` 1.2.0；`files` 白名单纳入 `scripts/check.mjs` 与 `tests`，不含发布核验工具。
+- README 重写：安装 pin、模型目录与「暂不可用」实测表、错误语义、上传约束、卡片四按钮、已知限制。
+- 新增 `tests/audit24.test.mjs` 13 例回归；全量 223 条测试与 71 项自检通过。
+
 ## 1.1.1 — 2026-12-16
 
 **积分用量可追溯**：用量卡片新增「积分消耗」窗口，显示今日已花与近 30 天累计，并新增「查看积分明细」按钮（最近 10 笔流水）。

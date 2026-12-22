@@ -144,16 +144,46 @@ export function ossPut(url, headers, body, { timeoutMs = 60_000, signal } = {}) 
   })
 }
 
+/** 参考素材体积上限：站点单文件最大 30MB（视频），留一倍余量；无上限读取会打爆宿主内存。 */
+export const MEDIA_MAX_BYTES = 64 * 1024 * 1024
+
+async function readCapped(response, maxBytes) {
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.length > maxBytes) throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    return buffer
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength ?? 0
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {})
+      throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    }
+    chunks.push(Buffer.from(value))
+  }
+  return Buffer.concat(chunks)
+}
+
 /** 从 URL / data URL / 裸 base64 取字节。 */
-export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } = {}) {
+export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch, maxBytes = MEDIA_MAX_BYTES } = {}) {
   if (source instanceof Uint8Array || Buffer.isBuffer(source)) return { bytes: Buffer.from(source), mime: "" }
   // {url} 对象与字符串 URL 同义（firstMedia 归一化前的原始形态也可能流到这里）
-  if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs, httpFetch })
+  if (source && typeof source === "object" && typeof source.url === "string") return bytesOf(source.url, { signal, timeoutMs, httpFetch, maxBytes })
   const text = String(source ?? "").trim()
   if (!text) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const dataUrl = /^data:([^,]*?);base64,(.*)$/is.exec(text)
   // mime 取第一个参数前的部分：data:image/png;charset=utf-8;base64,… 也要认（audit-109 P3-4）
-  if (dataUrl) return { bytes: assertNotTruncated(decodeBase64(dataUrl[2])), mime: dataUrl[1].split(";")[0].trim() }
+  if (dataUrl) {
+    const bytes = assertNotTruncated(decodeBase64(dataUrl[2]))
+    if (bytes.length > maxBytes) throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    return { bytes, mime: dataUrl[1].split(";")[0].trim() }
+  }
   if (/^https?:\/\//i.test(text)) {
     // 外部 CDN 挂死不能把生成请求永久挂起；外部 401/404 是素材问题，不是堆友登录态，
     // 所以错误不带外部 status（否则 errorResponse 原样保留 401，宿主会摘掉整个账号）。
@@ -175,10 +205,19 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch } 
       const status = ext >= 400 && ext < 500 && ext !== 401 ? 400 : undefined
       throw new DesignError(`参考素材下载失败 ${ext}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED", status })
     }
-    return { bytes: Buffer.from(await response.arrayBuffer()), mime: String(response.headers.get("content-type") ?? "") }
+    const declared = Number(response.headers.get("content-length"))
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    }
+    return { bytes: await readCapped(response, maxBytes), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）
-  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) return { bytes: assertNotTruncated(decodeBase64(text)), mime: "" }
+  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) {
+    const bytes = assertNotTruncated(decodeBase64(text))
+    if (bytes.length > maxBytes) throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    return { bytes, mime: "" }
+  }
   throw new DesignError("参考素材只支持 http(s) URL、data URL 或 base64", { code: "EMPTY_MEDIA" })
 }
 
@@ -239,7 +278,7 @@ function assertNotTruncated(bytes) {
  * 上传一份参考素材，返回站内 fileId。
  * @returns {Promise<{fileId:string, url?:string, name:string}>}
  */
-export async function uploadAsset(credential, source, { fileName, signal, fetcher, accept = "any" } = {}) {
+export async function uploadAsset(credential, source, { fileName, signal, fetcher, accept = "any", limits = null } = {}) {
   const { bytes, mime } = await bytesOf(source, { signal, httpFetch: fetcherOf(credential) })
   if (!bytes.length) throw new DesignError("参考素材为空", { code: "EMPTY_MEDIA" })
   const sniffed = sniffExt(bytes)
@@ -251,6 +290,16 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
   const isVideo = /^(mp4|mov|webm|m4v)$/i.test(sniffed) || /^video\//i.test(mime)
   if (accept === "image" && isVideo) throw new DesignError("图片模型不接受视频参考素材，请改用视频模型", { code: "UNSUPPORTED_MEDIA", status: 400 })
   if (accept === "video" && !isVideo) throw new DesignError("视频参考必须是视频素材（mp4/mov/webm）", { code: "UNSUPPORTED_MEDIA", status: 400 })
+  // 站点每模型自己的上传规则（formats / maxSizeMb）：在 assetCreate 之前拦，避免先传后拒留孤儿。
+  const rule = accept === "video" ? limits?.video : limits?.image
+  if (rule) {
+    if (Array.isArray(rule.formats) && rule.formats.length && !rule.formats.includes(String(ext).toLowerCase())) {
+      throw new DesignError(`这个模型只接受 ${rule.formats.join("/")} 格式的参考素材，收到 .${ext}`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    }
+    if (Number.isFinite(rule.maxSizeMb) && rule.maxSizeMb > 0 && bytes.length > rule.maxSizeMb * 1024 * 1024) {
+      throw new DesignError(`这个模型的参考素材单个不超过 ${rule.maxSizeMb}MB，收到 ${(bytes.length / 1024 / 1024).toFixed(1)}MB`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+    }
+  }
   const name = assertMediaName(fileName && /\.[a-z0-9]+$/i.test(fileName) ? fileName : `reference-${Date.now()}.${ext}`)
   const contentType = mime && mime !== "application/octet-stream" ? mime : mimeOf(ext)
 
@@ -303,22 +352,37 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
 }
 
 /** 批量上传，保序；任何一张失败整体失败（生成请求不能缺图）。支持 URL/字符串与 {bytes,name} 两种来源。 */
-export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher, accept = "any" } = {}) {
+export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher, accept = "any", limits = null, concurrency = 3 } = {}) {
   const list = (Array.isArray(sources) ? sources : [sources]).filter((item) => item != null && item !== "")
-  const out = []
-  try {
-    for (let index = 0; index < list.length; index += 1) {
+  const out = new Array(list.length)
+  let cursor = 0
+  let failure = null
+  const worker = async () => {
+    while (!failure) {
+      const index = cursor
+      cursor += 1
+      if (index >= list.length) return
       const item = list[index]
       const isBlobSource = item && typeof item === "object" && !(item instanceof Uint8Array) && !Buffer.isBuffer(item) && item.bytes
       const source = isBlobSource ? item.bytes : item
       const fileName = isBlobSource && item.name ? item.name : `${prefix}-${index + 1}`
-      out.push(await uploadAsset(credential, source, { fileName, signal, fetcher, accept }))
+      try {
+        out[index] = await uploadAsset(credential, source, { fileName, signal, fetcher, accept, limits })
+      } catch (error) {
+        if (!failure) failure = error
+        return
+      }
     }
+  }
+  try {
+    // Bounded concurrency (default 3): 30 refs no longer wait 30 serial create/PUT/confirm rounds; order preserved.
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, list.length)) }, () => worker()))
+    if (failure) throw failure
   } catch (error) {
     // 批量上传后续失败时，前面已 confirm 的素材也是孤儿（站点无删除端点）：把已成功清单
     // 连同本次失败的 orphanFileId 一并挂进 payload，供 errorResponse 暴露给宿主排查/手工清理（audit-147 P3-1）。
     if (error instanceof DesignError) {
-      const confirmed = out.map((item) => item.fileId).filter(Boolean)
+      const confirmed = out.filter(Boolean).map((item) => item.fileId).filter(Boolean)
       const own = error.payload?.orphanFileId ? [error.payload.orphanFileId] : []
       const orphans = [...confirmed, ...own]
       if (orphans.length) error.payload = { ...(error.payload ?? {}), orphanFileIds: orphans }

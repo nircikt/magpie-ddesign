@@ -40,7 +40,7 @@ export const DDesignPlugin = async (input, options) => {
       checkin: checkinHook(fetcher),
       action: actionHook(fetcher),
     },
-    provider: { id: PROVIDER, models: modelsHook() },
+    provider: { id: PROVIDER, models: modelsHook(fetcher) },
   }
 }
 
