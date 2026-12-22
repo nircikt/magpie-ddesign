@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.2.2 — 2026-12-22
+
+**修复 Node 22 下参考图下载超时永不触发（1.2.1 首次 CI 的 Node 22 矩阵暴露，Node 24 通过）。**
+
+- `src/asset.mjs` `bytesOf`：改用自建 `AbortController` + ref 住的 `setTimeout`。`AbortSignal.timeout` 的定时器在 Node 22 是 unref 的，当 fetch 桩或连接不持有事件循环句柄时事件循环先退出、超时永不触发，请求被永久挂起（测试报 `Promise resolution is still pending but the event loop has already resolved`）。
+- 超时现在覆盖到响应体读取结束（读取阶段被中止同样映射为 `TIMEOUT`，外部 signal 取消映射为 `ABORTED`），`finally` 里 `clearTimeout` 不留悬挂定时器。
+- 插件对外行为不变；Node 24 本地 228 条测试与 71 项自检通过，Node 22 / 24 CI 复核。
+
 ## 1.2.1 — 2026-12-22
 
 **启用 GitHub Actions CI（无插件代码改动）。**

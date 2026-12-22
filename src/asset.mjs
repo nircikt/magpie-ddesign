@@ -187,30 +187,45 @@ export async function bytesOf(source, { signal, timeoutMs = 30_000, httpFetch, m
   if (/^https?:\/\//i.test(text)) {
     // 外部 CDN 挂死不能把生成请求永久挂起；外部 401/404 是素材问题，不是堆友登录态，
     // 所以错误不带外部 status（否则 errorResponse 原样保留 401，宿主会摘掉整个账号）。
-    const timeout = AbortSignal.timeout(timeoutMs)
-    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-    let response
+    // 自己建 controller + ref 住的 setTimeout，不用 AbortSignal.timeout：后者的定时器是 unref 的，
+    // 在 Node 22 上当 fetch 桩/连接不持有事件循环句柄时定时器永远不会触发，请求被永久挂起（CI Node 22 实测）。
+    const timeout = new AbortController()
+    const timer = setTimeout(() => timeout.abort(new DOMException("参考素材下载超时", "TimeoutError")), timeoutMs)
+    const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
     try {
-      response = await (httpFetch ?? fetchWith)(text, { signal: combined })
-    } catch (error) {
-      if (signal?.aborted) throw new DesignError("参考素材下载已取消", { code: "ABORTED" })
-      if (error?.name === "TimeoutError" || timeout.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
-      throw new DesignError(`参考素材下载失败：${String(error?.message ?? error)}`, { code: "NETWORK", retryable: true })
+      let response
+      try {
+        response = await (httpFetch ?? fetchWith)(text, { signal: combined })
+      } catch (error) {
+        if (signal?.aborted) throw new DesignError("参考素材下载已取消", { code: "ABORTED" })
+        if (error?.name === "TimeoutError" || timeout.signal.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
+        throw new DesignError(`参考素材下载失败：${String(error?.message ?? error)}`, { code: "NETWORK", retryable: true })
+      }
+      if (!response.ok) {
+        const ext = response.status
+        // 外部 4xx（除 401）是确定性客户端错误（坏链/过期/防盗链）→400 invalid_request，
+        // 不让 agent 把永久坏链当上游故障反复重试；401 仍不带外部 status（避免宿主摘账号），
+        // 5xx/超时维持上游故障语义（audit-147 P3-4）。
+        const status = ext >= 400 && ext < 500 && ext !== 401 ? 400 : undefined
+        throw new DesignError(`参考素材下载失败 ${ext}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED", status })
+      }
+      const declared = Number(response.headers.get("content-length"))
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await response.body?.cancel?.().catch(() => {})
+        throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+      }
+      let bytes
+      try {
+        bytes = await readCapped(response, maxBytes)
+      } catch (error) {
+        if (signal?.aborted) throw new DesignError("参考素材下载已取消", { code: "ABORTED" })
+        if (error?.name === "TimeoutError" || error?.name === "AbortError" || timeout.signal.aborted) throw new DesignError(`参考素材下载超时（${Math.round(timeoutMs / 1000)} 秒）`, { code: "TIMEOUT", retryable: true })
+        throw error
+      }
+      return { bytes, mime: String(response.headers.get("content-type") ?? "") }
+    } finally {
+      clearTimeout(timer)
     }
-    if (!response.ok) {
-      const ext = response.status
-      // 外部 4xx（除 401）是确定性客户端错误（坏链/过期/防盗链）→400 invalid_request，
-      // 不让 agent 把永久坏链当上游故障反复重试；401 仍不带外部 status（避免宿主摘账号），
-      // 5xx/超时维持上游故障语义（audit-147 P3-4）。
-      const status = ext >= 400 && ext < 500 && ext !== 401 ? 400 : undefined
-      throw new DesignError(`参考素材下载失败 ${ext}（外部链接可能过期或防盗链）`, { code: "MEDIA_FETCH_FAILED", status })
-    }
-    const declared = Number(response.headers.get("content-length"))
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await response.body?.cancel?.().catch(() => {})
-      throw new DesignError(`参考素材超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`, { code: "UNSUPPORTED_MEDIA", status: 400 })
-    }
-    return { bytes: await readCapped(response, maxBytes), mime: String(response.headers.get("content-type") ?? "") }
   }
   // 裸 base64（没有 data: 前缀）
   if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text)) {
