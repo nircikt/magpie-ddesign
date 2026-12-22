@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.2.1 — 2026-12-22
+
+**启用 GitHub Actions CI（无插件代码改动）。**
+
+- `.github/workflows/check.yml`：每次 push / PR 在 Node 22 与 24 上跑 `node --test tests/*.test.mjs`、`node scripts/check.mjs` 与编码扫描（U+FFFD/控制字符）。
+- README 安装 pin 与验证命令更新到 `v1.2.1`。
+
 ## 1.2.0 — 2026-12-22
 
 **全量审计（audit-24：D1–D28 / O1–O10）修复 + 发布工程。** 测试 210 → 228 条，自检 71 项全过。

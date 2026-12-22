@@ -6,7 +6,7 @@
 
 ```powershell
 magpie plugin rm magpie-ddesign
-magpie plugin add github:nircikt/magpie-ddesign#v1.2.0
+magpie plugin add github:nircikt/magpie-ddesign#v1.2.1
 magpie provider on ddesign
 ```
 
@@ -85,7 +85,7 @@ magpie provider on ddesign
 ```powershell
 node scripts/check.mjs            # 71 项静态 + 行为自检
 node --test tests/*.test.mjs      # 228 条测试（含 tests/audit24.test.mjs 18 例）
-node scripts/verify-release.mjs . v1.2.0   # 七项发布门：工作树/标签/版本/Release/远端标签/注册且 on/装机版本
+node scripts/verify-release.mjs . v1.2.1   # 七项发布门：工作树/标签/版本/Release/远端标签/注册且 on/装机版本
 ```
 
-CI 模板：`scripts/check-workflow.yml`（Node 22 / 24 上跑 `node --test`、自检与编码扫描）。启用：`mkdir -p .github/workflows && cp scripts/check-workflow.yml .github/workflows/check.yml`，再用带 `workflow` scope 的凭据推送（当前本机 OAuth 凭据只有 `repo` scope，GitHub 拒绝推送 `.github/workflows/*`）。
+CI：`.github/workflows/check.yml` 在每次 push / PR 时于 Node 22 与 24 上跑 `node --test`、`scripts/check.mjs` 与编码扫描（U+FFFD/控制字符）。
