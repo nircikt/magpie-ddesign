@@ -6,7 +6,7 @@
 
 ```powershell
 magpie plugin rm magpie-ddesign
-magpie plugin add github:nircikt/magpie-ddesign#v1.2.2
+magpie plugin add github:nircikt/magpie-ddesign#v1.2.3
 magpie provider on ddesign
 ```
 
@@ -85,7 +85,7 @@ magpie provider on ddesign
 ```powershell
 node scripts/check.mjs            # 71 项静态 + 行为自检
 node --test tests/*.test.mjs      # 228 条测试（含 tests/audit24.test.mjs 18 例）
-node scripts/verify-release.mjs . v1.2.2   # 七项发布门：工作树/标签/版本/Release/远端标签/注册且 on/装机版本
+node scripts/verify-release.mjs . v1.2.3   # 七项发布门：工作树/标签/版本/Release/远端标签/注册且 on/装机版本
 ```
 
 CI：`.github/workflows/check.yml` 在每次 push / PR 时于 Node 22 与 24 上跑 `node --test`、`scripts/check.mjs` 与编码扫描（U+FFFD/控制字符）。

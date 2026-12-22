@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.2.3 — 2026-12-23
+
+**CI 升级到 node24 运行时的 action 新版（无插件代码改动）。**
+
+- `actions/checkout` v4 → v7（最新 v7.0.1），`actions/setup-node` v4 → v7（最新 v7.2.0）；两者均以 node24 为运行时，消除 "Node.js 20 is deprecated" 注解。
+- 输入参数不变：`node-version` 仍为 22 / 24 矩阵，步骤仍为 `node --test tests/*.test.mjs`、`node scripts/check.mjs`、编码扫描。
+
 ## 1.2.2 — 2026-12-22
 
 **修复 Node 22 下参考图下载超时永不触发（1.2.1 首次 CI 的 Node 22 矩阵暴露，Node 24 通过）。**
