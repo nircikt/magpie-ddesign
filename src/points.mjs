@@ -23,6 +23,33 @@ function numOrNull(value) {
   return Number.isFinite(n) ? n : null
 }
 
+// 分层 TTL（audit-24 D16/O4）：卡片刷新只新鲜读余额，任务/到期/流水按调用方给的 cacheMs 缓存；
+// 领取/签到等写动作后由 invalidateReadCaches 清掉，保证下一次卡片读到新状态。
+const READ_CACHE_MAX = 32
+const readCache = new Map()
+
+function readFingerprint(credential) {
+  const cookie = String(credential?.cookie ?? "")
+  return cookie ? createHash("sha256").update(cookie).digest("hex").slice(0, 16) : ""
+}
+
+async function cachedRead(credential, endpoint, cacheMs, loader) {
+  if (!(cacheMs > 0)) return loader()
+  const key = `${readFingerprint(credential)}:${endpoint}`
+  const hit = readCache.get(key)
+  if (hit && Date.now() - hit.at < cacheMs) return hit.value
+  const value = await loader()
+  if (readCache.has(key)) readCache.delete(key)
+  readCache.set(key, { at: Date.now(), value })
+  while (readCache.size > READ_CACHE_MAX) readCache.delete(readCache.keys().next().value)
+  return value
+}
+
+export function invalidateReadCaches(credential) {
+  const prefix = `${readFingerprint(credential)}:`
+  for (const key of [...readCache.keys()]) if (key.startsWith(prefix)) readCache.delete(key)
+}
+
 export function normalizeTask(task) {
   return {
     actionType: String(task?.code ?? task?.actionType ?? ""),
@@ -36,9 +63,11 @@ export function normalizeTask(task) {
   }
 }
 
-export async function readTasks(credential, { signal } = {}) {
-  const list = await request(credential, API.tasks, { signal })
-  return (Array.isArray(list) ? list : []).map(normalizeTask)
+export async function readTasks(credential, { signal, cacheMs = 0 } = {}) {
+  return cachedRead(credential, API.tasks, cacheMs, async () => {
+    const list = await request(credential, API.tasks, { signal })
+    return (Array.isArray(list) ? list : []).map(normalizeTask)
+  })
 }
 
 export function findDailyTask(tasks) {
@@ -124,28 +153,33 @@ export async function readBalance(credential, { signal } = {}) {
   }
 }
 
-export async function readExpiring(credential, { signal } = {}) {
-  const data = await request(credential, API.expiring, { signal })
-  return {
-    pointCount: numOrNull(data?.pointCount),
-    coinCount: numOrNull(data?.coinCount),
-  }
+export async function readExpiring(credential, { signal, cacheMs = 0 } = {}) {
+  return cachedRead(credential, API.expiring, cacheMs, async () => {
+    const data = await request(credential, API.expiring, { signal })
+    return {
+      pointCount: numOrNull(data?.pointCount),
+      coinCount: numOrNull(data?.coinCount),
+    }
+  })
 }
 
-export async function readRecent(credential, { signal } = {}) {
-  const data = await request(credential, API.recentPoint, { signal })
-  return {
-    pointCount: numOrNull(data?.pointCount),
-    pointExpireDate: data?.pointExpireDate ?? null,
-    coinCount: numOrNull(data?.coinCount),
-    coinExpireDate: data?.coinExpireDate ?? null,
-  }
+export async function readRecent(credential, { signal, cacheMs = 0 } = {}) {
+  return cachedRead(credential, API.recentPoint, cacheMs, async () => {
+    const data = await request(credential, API.recentPoint, { signal })
+    return {
+      pointCount: numOrNull(data?.pointCount),
+      pointExpireDate: data?.pointExpireDate ?? null,
+      coinCount: numOrNull(data?.coinCount),
+      coinExpireDate: data?.coinExpireDate ?? null,
+    }
+  })
 }
 
-export async function readRecords(credential, { pageNo = 1, pageSize = 20, signal } = {}) {
-  const data = await readRecordsFirstAvailable(credential, { pageNo, pageSize, signal })
-  const list = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
-  return list.map((item) => ({
+export async function readRecords(credential, { pageNo = 1, pageSize = 20, signal, cacheMs = 0 } = {}) {
+  return cachedRead(credential, `records:${pageNo}:${pageSize}`, cacheMs, async () => {
+    const data = await readRecordsFirstAvailable(credential, { pageNo, pageSize, signal })
+    const list = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
+    return list.map((item) => ({
     // 旧端点用有符号 count（负数=消费）；新端点/生成记录只给正数 costPoint，
     // 统一成负 count 交给 spendSummary，正数发放不在此列。
     costPoint: numOrNull(item?.costPoint) ?? 0,
@@ -156,7 +190,8 @@ export async function readRecords(credential, { pageNo = 1, pageSize = 20, signa
     createdAt: item?.gmtCreate ?? item?.createdAt ?? item?.createTime ?? null,
     // 站点真实字段是 gmtExpiredlid（历史拼写）；兼容 gmtExpired/gmtExpire 防上游改名后到期日恒 null
     expiresAt: item?.gmtExpiredlid ?? item?.gmtExpired ?? item?.gmtExpire ?? null,
-  }))
+    }))
+  })
 }
 
 /** listPointRecord 在部分账号上被站点下线；queryPointRecords 是当前页面使用的新端点。

@@ -179,6 +179,7 @@ export function filterSseStream(body) {
   const encoder = new TextEncoder()
   let buffer = ""
   let eventLines = []
+  let eventBytes = 0
   let eventName = ""
   let eventLine = ""
   const flushEvent = (controller) => {
@@ -187,6 +188,7 @@ export function filterSseStream(body) {
       controller.enqueue(encoder.encode(head + eventLines.join("\n") + "\n\n"))
     }
     eventLines = []
+    eventBytes = 0
     eventName = ""
     eventLine = ""
   }
@@ -201,6 +203,10 @@ export function filterSseStream(body) {
       return
     }
     eventLines.push(trimmed)
+    eventBytes += trimmed.length
+    if (eventBytes > MAX_EVENT_BYTES) {
+      controller.error(new Error("SSE 单个事件超过 2MiB（上游可能没有按事件分隔），已中止"))
+    }
   }
   return body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
@@ -219,6 +225,10 @@ export function filterSseStream(body) {
         takeLine(line, controller)
       }
       if (holdCR) buffer += "\r"
+      // D12 / AC9：未终止的单行 carry 必须有上限，否则上游持续发无换行长行会无限膨胀。
+      if (buffer.length > MAX_CARRY_CHARS) {
+        controller.error(new Error("SSE 未终止行超过 1MiB，已中止"))
+      }
     },
     flush(controller) {
       const tail = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "")
@@ -228,3 +238,6 @@ export function filterSseStream(body) {
     },
   }))
 }
+
+const MAX_CARRY_CHARS = 1024 * 1024
+const MAX_EVENT_BYTES = 2 * 1024 * 1024

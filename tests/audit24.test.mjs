@@ -11,7 +11,9 @@ import { usageHook } from "../src/auth.mjs"
 import { modelsHook } from "../src/hooks.mjs"
 import { MEDIA_MODELS, TEXT_MODELS, apiIdOf, bareModelName } from "../src/models.mjs"
 import { enrichTextModels, liveTextCatalog } from "../src/catalog.mjs"
-import { readRecords } from "../src/points.mjs"
+import { readRecords, readTasks, invalidateReadCaches } from "../src/points.mjs"
+import { handleVideo } from "../src/media-handlers.mjs"
+import { filterSseStream } from "../src/sse.mjs"
 
 function jsonResponse(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } })
@@ -229,4 +231,85 @@ test("D9 流水端点记忆：queryPointRecords 404 后下次直接走可用端�
   assert.equal(second.length, 1)
   assert.equal(calls.length, 1)
   assert.match(calls[0], /listPointRecord$/)
+})
+test("D16 分层 TTL：任务读取在 cacheMs 内只打一次上游，invalidateReadCaches 后重新读", async () => {
+  let calls = 0
+  const fetcher = async () => { calls += 1; return jsonResponse({ success: true, data: [{ code: "EVERYDAY_LOGIN", name: "每日登录", state: "FINISHED" }] }) }
+  const credential = { cookie: "sid=layered-ttl-audit24", csrf: "c", fetcher }
+  const first = await readTasks(credential, { cacheMs: 600_000 })
+  const second = await readTasks(credential, { cacheMs: 600_000 })
+  assert.equal(first.length, 1)
+  assert.equal(second.length, 1)
+  assert.equal(calls, 1)
+  invalidateReadCaches(credential)
+  await readTasks(credential, { cacheMs: 600_000 })
+  assert.equal(calls, 2)
+  // 不传 cacheMs（签到/领取路径）永远新鲜读
+  await readTasks(credential)
+  assert.equal(calls, 3)
+})
+
+test("O4 最近扣豆 = 窗口内最近一笔真实消费（不再限 5 分钟）", async () => {
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).toISOString()
+  const daysAgo = new Date(now.getTime() - 3 * 24 * 3600_000).toISOString()
+  const fetcher = async (url) => {
+    const target = String(url)
+    if (target.includes("getPoint")) return jsonResponse({ success: true, data: { amount: 100, userId: "u" } })
+    if (target.includes("getExpiringBalance")) return jsonResponse({ success: true, data: { pointCount: 0 } })
+    if (target.includes("queryPointTaskNew")) return jsonResponse({ success: true, data: [] })
+    if (target.includes("queryPointRecords")) return jsonResponse({ success: true, data: { list: [
+      { count: -25, actionTypeDesc: "图片生成消耗", gmtCreate: daysAgo },
+      { count: 80, actionTypeDesc: "每日登录", gmtCreate: today },
+    ] } })
+    return jsonResponse({ success: true, data: null })
+  }
+  const usage = await usageHook(fetcher)(authOf("sid=last-spend-audit24"))
+  assert.equal(usage.spending.lastSpend?.amount, 25)
+  assert.match(usage.windows.find((w) => w.name === "积分消耗").detail, /最近：图片生成消耗 -25/)
+})
+
+test("D17 共享 publicId 的裸视频 id → 400 AMBIGUOUS_MODEL，不静默落 V2V 规格", async () => {
+  const byApi = new Map()
+  for (const model of MEDIA_MODELS) {
+    if (model.kind !== "video") continue
+    byApi.set(model.apiId, [...(byApi.get(model.apiId) ?? []), model])
+  }
+  const shared = [...byApi.entries()].find(([, list]) => list.length > 1)
+  assert.ok(shared, "目录里存在 V2V/I2V 共享 publicId")
+  const [apiId] = shared
+  let upstream = 0
+  const fetcher = async () => { upstream += 1; return jsonResponse({ success: true, data: {} }) }
+  const error = await handleVideo({ cookie: "sid=ambiguous-audit24", csrf: "c", fetcher }, { method: "POST", body: JSON.stringify({ model: apiId, prompt: "hi" }) }).catch((e) => e)
+  assert.equal(error.code, "AMBIGUOUS_MODEL")
+  assert.equal(error.status, 400)
+  assert.equal(upstream, 0)
+})
+
+test("D12 SSE 未终止单行超过 1MiB → 流报错中止，不再无限膨胀", async () => {
+  const encoder = new TextEncoder()
+  const big = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode("data: " + "x".repeat(1024 * 1024 + 16)))
+      controller.close()
+    },
+  })
+  await assert.rejects(async () => { for await (const _chunk of filterSseStream(big)) void _chunk })
+})
+
+test("O1 动态目录：live inputModalities 带 video 时 capabilities.input.video=true 且上下文取 live 值", async () => {
+  const live = [{ value: "qwen3.8-flash", maxContextLength: 321000, maxOutputLength: 4096, toolCall: true, reasoning: true, inputModalities: ["text", "image", "video"] }]
+  const fetcher = async (url) => {
+    const target = String(url)
+    if (/\/models$/.test(target)) return jsonResponse({ success: true, data: live })
+    if (target.includes("listIntegrateModel")) return jsonResponse({ success: true, data: {} })
+    return jsonResponse({ success: true, data: null })
+  }
+  const entries = await modelsHook(fetcher)({}, { auth: authOf("sid=dynamic-hooks-audit24") })
+  const flash = entries["qwen3.8-flash"]
+  assert.equal(flash.limit.context, 321000)
+  assert.equal(flash.capabilities.input.video, true)
+  assert.equal(flash.capabilities.input.image, true)
+  const other = entries["qwen4-max"]
+  assert.equal(other.capabilities.input.video, false)
 })

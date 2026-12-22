@@ -59,6 +59,14 @@ function textModels() {
   return TEXT_MODELS.filter((model) => model.available)
 }
 
+/** 文本模型输入类别：按静态 vision 与动态 videoInput（live inputModalities）生成。 */
+function textInputModalities(model) {
+  const input = ["text"]
+  if (model.vision) input.push("image")
+  if (model.videoInput) input.push("video")
+  return input
+}
+
 export function configHook() {
   return async (config) => {
     config.provider ??= {}
@@ -68,7 +76,7 @@ export function configHook() {
       models[model.apiId] = {
         name: model.name,
         limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },
-        modalities: { input: model.vision ? ["text", "image"] : ["text"], output: ["text"] },
+        modalities: { input: textInputModalities(model), output: ["text"] },
         attachment: model.vision,
         reasoning: model.reasoning,
         tool_call: model.tools,
@@ -144,7 +152,7 @@ export function modelsHook(fetcher = null) {
           reasoning: model.reasoning,
           attachment: model.vision,
           toolcall: model.tools,
-          input: { text: true, image: model.vision, audio: false, video: false, pdf: false },
+          input: { text: true, image: model.vision, audio: false, video: Boolean(model.videoInput), pdf: false },
           output: { text: true, image: false, video: false, audio: false, pdf: false },
         },
         limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },

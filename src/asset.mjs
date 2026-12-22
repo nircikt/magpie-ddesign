@@ -352,8 +352,33 @@ export async function uploadAsset(credential, source, { fileName, signal, fetche
 }
 
 /** 批量上传，保序；任何一张失败整体失败（生成请求不能缺图）。支持 URL/字符串与 {bytes,name} 两种来源。 */
+/** 批量上传前的总量估算（只估 data URL 与二进制；URL 素材不计入，单文件上限仍由 uploadAsset 按真实字节拦）。 */
+function approxBytesOf(item) {
+  if (!item) return 0
+  if (typeof item === "string") {
+    const match = /^data:[^,]*;base64,(.*)$/s.exec(item)
+    return match ? Math.floor((match[1].length * 3) / 4) : 0
+  }
+  const bytes = item?.bytes ?? item
+  return Number(bytes?.length) || 0
+}
+
 export async function uploadAssets(credential, sources, { prefix = "reference", signal, fetcher, accept = "any", limits = null, concurrency = 3 } = {}) {
   const list = (Array.isArray(sources) ? sources : [sources]).filter((item) => item != null && item !== "")
+  // D11：站点规则的跨素材总量闸（maxTotalCount / maxTotalMb）同样在 assetCreate 之前拦。
+  if (limits) {
+    const maxTotalCount = Number(limits.total?.maxCount)
+    if (Number.isFinite(maxTotalCount) && list.length > maxTotalCount) {
+      throw new DesignError(`本次最多上传 ${maxTotalCount} 个参考素材，收到 ${list.length} 个`, { code: "TOO_MANY_REFERENCES", status: 400 })
+    }
+    const maxTotalMb = Number(limits.total?.maxMb)
+    if (Number.isFinite(maxTotalMb) && maxTotalMb > 0) {
+      const total = list.reduce((sum, item) => sum + approxBytesOf(item), 0)
+      if (total > maxTotalMb * 1024 * 1024) {
+        throw new DesignError(`参考素材总大小超过站点上限 ${maxTotalMb}MB`, { code: "UNSUPPORTED_MEDIA", status: 400 })
+      }
+    }
+  }
   const out = new Array(list.length)
   let cursor = 0
   let failure = null

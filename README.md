@@ -59,16 +59,33 @@ magpie provider on ddesign
 
 ## 已知限制
 
-- `maxConcurrency` 保持 1：站点对并发敏感，长视频任务期间其他请求会排队。
-- 文本模型价格（costIn/costOut）仍为静态表数值，未从实时目录透传为宿主 `cost` 字段。
+- `maxConcurrency` 保持 1：站点对并发敏感；一次视频生成（轮询退避到 10s，最长约 15 分钟）期间其他请求会排队。
+- 长任务：建单后轮询瞬时失败会在预算内重试；持续失败 / 超时返回 `504 TASK_PENDING` / `TASK_TIMEOUT` + `task_id`，宿主或用户可凭 `task_id` 到站点生成历史取回结果，**不要重发**（会重复扣豆）。
+- 媒体模型 `limit.context` 是站点提示词字符上限（`promptMax`：图片 2000、视频 1000–5000），不是 token 数；`limit.output` 固定 1。`free: true` 仅表示站点给了免费次数，不代表无限免费。
+- 暂不透传：图片 `mask`（局部重绘）、视频 `enableAudio` / `enableMultiShots`（当前固定 false）、`response_format`（站点未公开对应字段）。
+- 文本模型价格（costIn/costOut）仍为静态表数值，未透传为宿主 `cost` 字段。
 - 浏览器登录依赖本机 Chrome / Edge / Brave / Chromium 与全局 `WebSocket`（Node 22+ 或 Bun 宿主）。
+- 共享 publicId 的视频模型（同时有 V2V 与 I2V 两套规格）必须传带 `(V2V)` / `(I2V)` 的展示名；裸 32 位 id 会 400 `AMBIGUOUS_MODEL`。
+
+## 模块结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.mjs` | 只做装配；唯一导出 `DDesignPlugin` + `_internal` |
+| `src/auth.mjs` | 登录方式（浏览器 / 粘贴 Cookie）与 chat 转发（含错误归一、SSE 过滤）；重导出旧导入面 |
+| `src/usage.mjs` | 用量卡片、卡片动作、每日签到（分层 TTL、单飞、过期扣除单列） |
+| `src/media-handlers.mjs` | 图片 / 视频请求处理（上传约束前置、首尾帧与参考分流、歧义 id 拦截） |
+| `src/catalog.mjs` | 动态目录（实时 `/models` 元数据刷新 + 可选新模型探测） |
+| `src/media.mjs` / `src/asset.mjs` / `src/sse.mjs` / `src/http.mjs` | 任务生命周期、上传与 OSS、SSE 解析、错误 IR 与请求 |
+| `src/points.mjs` / `src/models.mjs` / `src/credential.mjs` / `src/browser-login.mjs` | 站点积分接口、静态模型表、凭据解析、CDP 登录 |
+| `scripts/check.mjs` / `scripts/verify-release.mjs` / `tests/` | 自检、发布七项门、行为回归 |
 
 ## 开发与发布
 
 ```powershell
 node scripts/check.mjs            # 71 项静态 + 行为自检
-node --test tests/*.test.mjs      # 223 条测试（含 tests/audit24.test.mjs）
+node --test tests/*.test.mjs      # 228 条测试（含 tests/audit24.test.mjs 18 例）
 node scripts/verify-release.mjs . v1.2.0   # 七项发布门：工作树/标签/版本/Release/远端标签/注册且 on/装机版本
 ```
 
-CI：`.github/workflows/check.yml` 在 Node 22 与 24 上跑测试、自检与编码扫描（U+FFFD/控制字符）。
+CI 模板：`scripts/check-workflow.yml`（Node 22 / 24 上跑 `node --test`、自检与编码扫描）。启用：`mkdir -p .github/workflows && cp scripts/check-workflow.yml .github/workflows/check.yml`，再用带 `workflow` scope 的凭据推送（当前本机 OAuth 凭据只有 `repo` scope，GitHub 拒绝推送 `.github/workflows/*`）。

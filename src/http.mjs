@@ -178,7 +178,9 @@ export async function request(credential, path, { method, body, signal, timeoutM
       if (canRetryVerb && attempt <= retries && retryable) {
         // 尊重上游 Retry-After；但超过 5s 就不在插件里干等（会卡住卡片/登录），把退避交回宿主。
         const hinted = error instanceof DesignError ? error.retryAfterMs : null
-        const wait = Number.isFinite(hinted) && hinted > 0 ? hinted : 300 * attempt
+        // D8：429 没有 Retry-After 头时用 1s 起指数退避（1s、2s…），其余错误保持 300ms 起；有头一律按头（上限 5s）。
+        const rateLimited = Number(error?.status ?? 0) === 429
+        const wait = Number.isFinite(hinted) && hinted > 0 ? hinted : (rateLimited ? 1000 : 300) * attempt
         if (wait > 5000) throw error
         await sleep(wait, signal)
         continue

@@ -290,6 +290,8 @@ export function uploadRulesOf(modelMeta) {
 /** 多规则取最严（最小上限），避免按宽松规则传上去、按严格规则被拒留下孤儿素材。 */
 export function uploadLimitsOf(modelMeta) {
   const rules = uploadRulesOf(modelMeta)
+  let totalCount = null
+  let totalMb = null
   const pick = (kind) => {
     let formats = null
     let maxSizeMb = null
@@ -304,10 +306,16 @@ export function uploadLimitsOf(modelMeta) {
       if (Number.isFinite(size) && size > 0) maxSizeMb = maxSizeMb == null ? size : Math.min(maxSizeMb, size)
       const count = Number(cfg.maxCount)
       if (Number.isFinite(count) && count >= 0) maxCount = maxCount == null ? count : Math.min(maxCount, count)
+      const allCount = Number(cfg.maxTotalCount)
+      if (Number.isFinite(allCount) && allCount >= 0) totalCount = totalCount == null ? allCount : Math.min(totalCount, allCount)
+      const allMb = Number(cfg.maxTotalMb ?? cfg.maxTotalSizeMb)
+      if (Number.isFinite(allMb) && allMb > 0) totalMb = totalMb == null ? allMb : Math.min(totalMb, allMb)
     }
     return { formats, maxSizeMb, maxCount }
   }
-  return { image: pick("image"), video: pick("video") }
+  const image = pick("image")
+  const video = pick("video")
+  return { image, video, total: { maxCount: totalCount, maxMb: totalMb } }
 }
 
 /** 生成前的上传约束：目录拿不到就返回 null（回退全局白名单，不阻塞生成）。 */

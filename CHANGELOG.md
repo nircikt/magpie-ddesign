@@ -2,7 +2,7 @@
 
 ## 1.2.0 — 2026-12-22
 
-**全量审计（audit-24：D1–D28 / O1–O10）修复 + 发布工程。** 测试 210 → 223 条，自检 71 项全过。
+**全量审计（audit-24：D1–D28 / O1–O10）修复 + 发布工程。** 测试 210 → 228 条，自检 71 项全过。
 
 ### 正确性 / 计费安全
 
@@ -30,12 +30,24 @@
 - **D3 结论修正**：对 13 个「目录里挂着但静态表不可用」的模型逐个 1-token 实测，**全部仍不可调**（CE-011 / CE-001 / PL-004），`available:false` 正确，不翻 available。`DDESIGN_DISCOVER=1` 时才做最小 chat 探测并入真回了 choices 的新模型（默认关）。
 - `provider.models` 接收 `options.fetch` 注入的 fetcher；任何失败回退静态表。
 
+### 结构与余项（D8 / D12 / D13 / D16 / D17 / D25 / O1 / O4 / O10）
+
+- **O10 结构拆分**：`auth.mjs` 1037 行 → `auth.mjs` 465 行（登录 + chat）+ `usage.mjs` 291 行（卡片/动作/签到）+ `media-handlers.mjs` 311 行（图片/视频请求处理）；`auth.mjs` 原样重导出旧导入面，测试与 index 无需改动。
+- **D16 分层 TTL**：卡片刷新余额/账号每次新鲜读；任务、到期、最近一笔、流水 5 分钟缓存（`points.mjs` 有界读缓存 32 项）；签到/领取/spend 动作后 `invalidateReadCaches` 清空。usage 单飞 + 缓存后一次刷新最多 2 个上游请求（原 6 个）。
+- **O4 最近扣豆**：`lastSpend` 改为窗口内最近一笔真实消费（原限 5 分钟内，隔天看永远是「无」）。
+- **D17 歧义 publicId**：视频模型裸 32 位 publicId 同时对应 V2V 与 I2V 时直接 400 `AMBIGUOUS_MODEL`，要求带 `(V2V)` / `(I2V)` 展示名，不再静默落 V2V 规格。
+- **D8 退避**：GET 重试本来已尊重 `Retry-After`；429 无头时改为 1s 起指数退避（其余 300ms 起），有头按头（>5s 交还宿主）。
+- **D12 SSE carry 上限**：`filterSseStream` 未终止单行 >1MiB 或单事件累计 >2MiB 即 `controller.error` 中止。
+- **D11 余项**：上传规则同时解析 `maxTotalCount` / `maxTotalMb`，批量上传前按估算总量拦截。
+- **O1 余项**：live `inputModalities` 含 `video` 的文本模型（如 qwen3.8-flash）动态声明 `capabilities.input.video=true`；`cost` 透传因宿主只接受有限数字而暂缓（README 已列）。
+- **D13 / D14 / D25 文档化**：mask、enableAudio/enableMultiShots、response_format 列入「暂不透传」；媒体 `limit.context` 注明是提示词字符上限；`maxConcurrency=1` 与长任务 `TASK_PENDING` 语义写入 README。
+
 ### 发布工程（O8 / D20）
 
-- 新增 `scripts/verify-release.mjs`（七项发布门）、`.github/workflows/check.yml`（Node 22 + 24：测试、`scripts/check.mjs`、U+FFFD/控制字符编码扫描）。
+- 新增 `scripts/verify-release.mjs`（七项发布门）、`scripts/check-workflow.yml`（Node 22 + 24：测试、`scripts/check.mjs`、U+FFFD/控制字符编码扫描；待补 `workflow` scope 后拷入 `.github/workflows/check.yml` 启用）。
 - `package.json` 1.2.0；`files` 白名单纳入 `scripts/check.mjs` 与 `tests`，不含发布核验工具。
 - README 重写：安装 pin、模型目录与「暂不可用」实测表、错误语义、上传约束、卡片四按钮、已知限制。
-- 新增 `tests/audit24.test.mjs` 13 例回归；全量 223 条测试与 71 项自检通过。
+- 新增 `tests/audit24.test.mjs` 18 例回归（含撤修复即红的变异验证）；全量 228 条测试与 71 项自检通过。
 
 ## 1.1.1 — 2026-12-16
 

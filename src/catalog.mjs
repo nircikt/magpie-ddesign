@@ -95,6 +95,8 @@ export function enrichTextModels(live) {
       output: numOr(entry.maxOutputLength, model.output),
       tools: typeof entry.toolCall === "boolean" ? entry.toolCall : model.tools,
       vision: inputModalities.length ? inputModalities.includes("image") : model.vision,
+      // O1：线上 inputModalities 已声明 video 输入的模型（如 qwen3.8-flash）不再被静态表写死 false。
+      videoInput: inputModalities.length ? inputModalities.includes("video") : Boolean(model.videoInput),
       reasoning: typeof entry.reasoning === "boolean" ? entry.reasoning : model.reasoning,
     }
   })
@@ -168,6 +170,7 @@ export async function discoverTextModels(credential, { signal, environment = pro
         reasoning: Boolean(entry.reasoning),
         tools: Boolean(entry.toolCall),
         vision: Array.isArray(entry.inputModalities) ? entry.inputModalities.includes("image") : false,
+        videoInput: Array.isArray(entry.inputModalities) ? entry.inputModalities.includes("video") : false,
         costIn: null,
         costOut: null,
         tag: "新发现",
