@@ -135,18 +135,19 @@ export function usageHook(fetcher = null) {
               name: "堆豆",
               balance: balance.amount,
               unit: "堆豆",
-              display: `剩余 ${balance.amount} 堆豆`,
+              display: `剩余 ${balance.amount} 堆豆 · 钱包余额`,
+              detail: "堆豆钱包余额；上游场景通道额度独立，不等同于本站余额",
               aside: true,
             }
-          : { name: "堆豆", display: "余额未知（站点未返回）", aside: true },
+          : { name: "堆豆", display: "钱包余额未知（站点未返回）", aside: true },
         ...(records ? [{
           name: "积分消耗",
-          display: `今日已花 ${spend.todaySpend} 堆豆 · 近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆`,
+          display: `今日已花 ${spend.todaySpend} 堆豆 · 近 ${spend.windowDays} 天已花 ${spend.windowSpend} 堆豆`,
           detail: spend.lastSpend ? `最近：${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount} 堆豆` : `最近 ${spend.windowDays} 天没有扣豆记录`,
           aside: true,
         }] : []),
         ...(spend.expired > 0 ? [{ name: "过期扣除", display: `近 ${spend.windowDays} 天过期 ${spend.expired} 堆豆（不计入已花）`, aside: true }] : []),
-        ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 个今天到期`, aside: true }] : []),
+        ...(dueToday != null && dueToday > 0 ? [{ name: "今日到期", display: `${dueToday} 堆豆`, detail: "今天 24:00 前到期", aside: true }] : []),
         ...(tasks ? [{
           name: "任务",
           display: `待完成 ${tasks.filter((task) => !task.finished && task.taskType !== "EVERYDAY").length} / ${tasks.length} 个`,
@@ -207,7 +208,7 @@ export function actionHook(fetcher = null) {
       invalidateUsage(credential)
       try {
         const [balance, expiring] = await Promise.all([readBalance(credential, { signal }), readExpiring(credential, { signal }).catch(() => null)])
-        const due = expiring?.pointCount ? `，${expiring.pointCount} 个今天到期` : ""
+        const due = expiring?.pointCount ? `，${expiring.pointCount} 堆豆今天到期` : ""
         // 缺值用描述性兜底，不拼「剩余 null/0 堆豆」（V3）
         const amountText = balance.amount != null ? `剩余 ${balance.amount} 堆豆` : "堆豆余额未知（站点未返回）"
         return { message: `${amountText}${due}` }
@@ -230,7 +231,7 @@ export function actionHook(fetcher = null) {
           return `${String(record?.createdAt ?? "").slice(5, 16)} ${desc} -${amount}`
         })
         return {
-          message: `今日已花 ${spend.todaySpend} 堆豆，近 ${spend.windowDays} 天 ${spend.windowSpend} 堆豆${balance?.amount != null ? `，剩余 ${balance.amount} 堆豆` : ""}${spend.expired > 0 ? `（另有 ${spend.expired} 堆豆过期扣除，不计入已花）` : ""}；最近扣豆：${spend.lastSpend ? `${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount}` : "无"}`,
+          message: `今日已花 ${spend.todaySpend} 堆豆，近 ${spend.windowDays} 天已花 ${spend.windowSpend} 堆豆${balance?.amount != null ? `，剩余 ${balance.amount} 堆豆` : ""}${spend.expired > 0 ? `（另有 ${spend.expired} 堆豆过期扣除，不计入已花）` : ""}；最近扣豆：${spend.lastSpend ? `${spend.lastSpend.desc || "消耗"} -${spend.lastSpend.amount}` : "无"}`,
           recent,
           spending: spend,
         }

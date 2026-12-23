@@ -476,7 +476,7 @@ export async function createImage(credential, { apiId, model, prompt, n = 1, siz
  * 生成视频。firstFrame/lastFrame 是站内 fileId；refs 是同组的参考图/参考视频 fileId。
  * videoGenerateType 按模型分组（I2V / V2V），无素材的纯文生视频省略该字段（站点默认 T2V）。
  */
-export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], imageRefs, videoRefs, firstFrame, lastFrame, signal } = {}) {
+export async function createVideo(credential, { apiId, model, prompt, duration = 5, size, ratio, clarity, refs = [], imageRefs, videoRefs, firstFrame, lastFrame, enableAudio = false, enableMultiShots = false, signal } = {}) {
   const imageList = Array.isArray(imageRefs) ? imageRefs : Array.isArray(refs) ? refs : []
   const videoList = Array.isArray(videoRefs) ? videoRefs : []
   const { spec, text } = checkVideoInput({
@@ -502,8 +502,8 @@ export async function createVideo(credential, { apiId, model, prompt, duration =
     clarity: chosenClarity,
     duration: chosenDuration,
     ratio: chosenRatio,
-    enableAudio: false,
-    enableMultiShots: false,
+    enableAudio: Boolean(enableAudio),
+    enableMultiShots: Boolean(enableMultiShots),
     generateMode: "INTELLIGENT",
   }
   const picFiles = []

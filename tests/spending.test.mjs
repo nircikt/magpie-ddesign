@@ -47,7 +47,7 @@ test("usage card shows today spend and 30-day spend, excluding sign-in rewards",
   const window = usage.windows.find((w) => w.name === "积分消耗")
   assert.ok(window, "spending window present")
   assert.match(window.display, /今日已花 12 堆豆/)
-  assert.match(window.display, /近 30 天 20 堆豆/)
+  assert.match(window.display, /近 30 天已花 20 堆豆/)
   assert.equal(usage.spending.todaySpend, 12)
   assert.equal(usage.spending.windowSpend, 20)
   assert.ok(usage.actions.some((a) => a.id === "spend"), "spend action present")

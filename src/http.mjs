@@ -200,7 +200,7 @@ export async function request(credential, path, { method, body, signal, timeoutM
 //   - 请求级（参数不对、素材类型不支持）：400，agent 能自己改参数重试
 //   - 其它：上游故障，502/503
 const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_FOUND", "NO_PERMISSION", "MODEL_OFFLINE"])
-const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST", "PROMPT_TOO_LONG", "MISSING_REFERENCE"])
+const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "UNSUPPORTED_PARAM", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST", "PROMPT_TOO_LONG", "MISSING_REFERENCE"])
 const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
 const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
 export const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
@@ -213,6 +213,17 @@ export const SCENE_QUOTA_SIGNALS = /总额度已消耗完|场景总额度/i
 
 export function isSceneQuotaExhausted(message) {
   return SCENE_QUOTA_SIGNALS.test(String(message ?? ""))
+}
+
+export function sceneQuotaMessage(message) {
+  const scene = /Nano banana pro/i.test(String(message ?? "")) ? "（Nano banana pro / ideaLAB）" : ""
+  return `堆友上游场景通道资源耗尽${scene}；这是上游通道侧限制，可稍后重试或联系 ideaLAB 平台`
+}
+
+/** 上游正文里常见的 `businessCode: CE-001` / `businessCode: rate_limit_exceeded`。 */
+export function businessCodeOf(message) {
+  const match = /(?:^|[\s,;])businessCode:\s*([A-Za-z0-9_-]+)/i.exec(String(message ?? ""))
+  return match ? match[1] : ""
 }
 
 /** 只有这些码才代表「额度真的没了」；普通数字 429 是限流，不是欠费。 */
@@ -239,6 +250,46 @@ export function statusOfCode(value) {
     if (numeric >= 400 && numeric < 600) return numeric
   }
   return 0
+}
+
+/**
+ * 统一的上游错误分类：chat 的 200 信封与媒体/堆豆的 DesignError 共用。
+ * `credit` 是结构化结论，调用方不再靠文案二次猜；显示文案另行中性化。
+ */
+export function classifyUpstreamFailure({ code = "", message = "", status = 0 } = {}) {
+  const rawCode = String(code ?? "").trim()
+  const text = String(message ?? "")
+  const business = businessCodeOf(text)
+  const effectiveCode = rawCode && rawCode !== "0" ? rawCode : business
+  const byCode = statusOfCode(effectiveCode)
+  const numeric = Number(effectiveCode)
+  const explicit = Number(status)
+
+  if (isSceneQuotaExhausted(text)) {
+    return { kind: "scene_quota", status: 429, credit: false, message: sceneQuotaMessage(text) }
+  }
+  if (effectiveCode === "SIGN_IN_REQUIRED" || effectiveCode === "NO_COOKIE" || byCode === 401 || explicit === 401) {
+    return { kind: "auth", status: 401, credit: false, message: text }
+  }
+  if (MODEL_CODES.has(effectiveCode) || byCode === 404 || explicit === 404) {
+    return { kind: "model", status: 404, credit: false, message: text }
+  }
+  if (QUOTA_CODES.has(effectiveCode) || byCode === 402 || explicit === 402) {
+    return { kind: "quota", status: byCode === 402 || explicit === 402 ? 402 : 429, credit: true, message: text }
+  }
+  if (CREDIT_WORDS.test(text) && !RATE_LIMIT_SIGNALS.test(text)) {
+    return { kind: "quota", status: 429, credit: true, message: text }
+  }
+  if (RATE_LIMIT_SIGNALS.test(text) || byCode === 429 || explicit === 429) {
+    return { kind: "rate_limit", status: 429, credit: false, message: text }
+  }
+  if (effectiveCode === "PERMISSION_DENIED" || explicit === 403) {
+    return { kind: "permission", status: 403, credit: false, message: text }
+  }
+  if (REQUEST_CODES.has(effectiveCode) || RETRYABLE_ACTIONS.has(effectiveCode) || byCode === 400 || explicit === 400) {
+    return { kind: "request", status: 400, credit: false, message: text }
+  }
+  return { kind: "upstream", status: 502, credit: null, message: text }
 }
 
 /** HTTP 200 信封里的额度类失败，也要当成 429 处理。
@@ -320,10 +371,15 @@ export function errorResponse(error, fallbackMessage = "堆友接口暂时不可
   }
   // 只有真的额度耗尽才改写文案并打 credit 标记；普通限流保留站点原文案。
   if (status === 429 && type === "upstream_error") type = "rate_limit_error"
+  const sceneQuota = isSceneQuotaExhausted(message)
+  if (sceneQuota) {
+    status = 429
+    type = "rate_limit_error"
+  }
   // 402 是天然欠费语义（creditExhausted 也认 402），必须与 429 额度耗尽同样打 credit 标记，
   // 否则宿主收不到 credit=exhausted、账号额度卡片不更新（audit-141 P3-7）。
-  const quota = status === 402 || (status === 429 && (QUOTA_CODES.has(code) || (CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message)) || creditExhausted(design?.payload, 0)))
-  const body = { error: { type, code, message } }
+  const quota = !sceneQuota && (status === 402 || (status === 429 && (QUOTA_CODES.has(code) || (CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message)) || creditExhausted(design?.payload, 0))))
+  const body = { error: { type, code, message: sceneQuota ? sceneQuotaMessage(message) : message } }
   // 上传/建单失败时站点可能已留孤儿素材（无删除端点）：把 orphanFileId(s) 暴露给宿主，
   // 否则清理信息只挂在 payload 里被整体丢弃，永远到不了日志/agent（audit-147 P3-1）。
   const payload = design?.payload
@@ -385,7 +441,7 @@ export function chatErrorResponse(status, message, { quota = false, credit = nul
     : sceneQuota
       // 宿主会对 429 文案做余额/额度关键词分类；给宿主的消息不能含「余额/额度/quota」等词，
       // 否则即使不打 credit=exhausted 也会被标成「429 余额不足」并锁 30 分钟。
-      ? `堆友上游场景通道资源耗尽${/Nano banana pro/i.test(message) ? "（Nano banana pro / ideaLAB）" : ""}；这是上游通道侧限制，可稍后重试或联系 ideaLAB 平台`
+      ? sceneQuotaMessage(message)
       : message
   const headers = { "content-type": "application/json" }
   if (status === 403) headers["x-magpie-sign-in"] = "kept"

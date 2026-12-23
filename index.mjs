@@ -24,16 +24,24 @@ import { providerManifest } from "./src/manifest.mjs"
 const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 const provider = providerManifest(PROVIDER)
 
+/** 默认 1（站点对并发敏感）；需要文本/媒体并行时显式设置，别静默放大。 */
+function maxConcurrencyOf() {
+  const configured = Number(process.env.DDESIGN_MAX_CONCURRENCY)
+  if (Number.isFinite(configured) && configured >= 1) return Math.floor(configured)
+  return provider.maxConcurrency || 1
+}
+
 // 契约铁律：fetch 优先用宿主注入的 options.fetch（代理/CA/隔离与宿主一致），没注入就回退 globalThis.fetch。
 // 注入是实例级的：fetcher 随工厂闭包进各钩子、挂到 credential 上，同进程多实例互不覆盖。
 export const DDesignPlugin = async (input, options) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : null
+  const maxConcurrency = maxConcurrencyOf()
   return {
     config: configHook(),
     auth: {
       provider: PROVIDER,
       icon: manifest.magpie.icon,
-      ...(provider.maxConcurrency ? { maxConcurrency: provider.maxConcurrency } : {}),
+      ...(maxConcurrency ? { maxConcurrency } : {}),
       methods: methodsHook(fetcher),
       loader: loaderHook(fetcher),
       usage: usageHook(fetcher),

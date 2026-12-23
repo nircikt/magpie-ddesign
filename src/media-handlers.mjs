@@ -6,8 +6,71 @@ import { DesignError } from "./http.mjs"
 import { MEDIA_BY_API_ID, MEDIA_BY_ID, MEDIA_MODELS, TEXT_BY_API_ID, apiIdOf, bareModelName } from "./models.mjs"
 import { createImage, createVideo, checkImageInput, checkVideoInput, specOf, waitForTask, mediaUploadLimits } from "./media.mjs"
 import { sniffExt, uploadAssets } from "./asset.mjs"
+import { fetcherOf } from "./fetch-impl.mjs"
 
-function mediaResult(works, extra = {}) {
+const B64_MAX_BYTES = 32 * 1024 * 1024
+
+function boolOf(value, fallback = false) {
+  if (value == null || value === "") return fallback
+  if (typeof value === "boolean") return value
+  const text = String(value).trim().toLowerCase()
+  if (["1", "true", "yes", "on"].includes(text)) return true
+  if (["0", "false", "no", "off"].includes(text)) return false
+  throw new DesignError("enableAudio / enableMultiShots 只接受 true 或 false", { code: "INVALID_REQUEST", status: 400 })
+}
+
+function responseFormatOf(body) {
+  const value = String(body?.response_format ?? "").trim().toLowerCase()
+  if (!value) return ""
+  if (value !== "url" && value !== "b64_json") {
+    throw new DesignError("response_format 只支持 url 或 b64_json", { code: "UNSUPPORTED_PARAM", status: 400 })
+  }
+  return value
+}
+
+async function downloadBytes(credential, url, signal) {
+  if (!url) throw new DesignError("生成结果没有下载地址", { code: "EMPTY_MEDIA", status: 502 })
+  const response = await fetcherOf(credential)(url, { signal })
+  if (!response.ok) throw new DesignError(`下载生成结果失败：HTTP ${response.status}`, { code: "MEDIA_DOWNLOAD_FAILED", status: 502 })
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.byteLength > B64_MAX_BYTES) throw new DesignError("生成结果超过 32MB，无法 b64_json 返回", { code: "BAD_PAYLOAD", status: 502 })
+    return buffer
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength ?? 0
+    if (total > B64_MAX_BYTES) {
+      await reader.cancel().catch(() => {})
+      throw new DesignError("生成结果超过 32MB，无法 b64_json 返回", { code: "BAD_PAYLOAD", status: 502 })
+    }
+    chunks.push(Buffer.from(value))
+  }
+  return Buffer.concat(chunks)
+}
+
+async function mediaResult(works, extra = {}, { responseFormat = "", credential, signal } = {}) {
+  if (String(responseFormat).toLowerCase() === "b64_json") {
+    const data = []
+    for (const item of works) {
+      const bytes = await downloadBytes(credential, item.url, signal)
+      data.push({
+        b64_json: bytes.toString("base64"),
+        ...(item.cover ? { cover_url: item.cover } : {}),
+        ...(item.duration ? { duration: item.duration } : {}),
+      })
+    }
+    return new Response(JSON.stringify({
+      created: Math.floor(Date.now() / 1000),
+      data,
+      ...extra,
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  }
   return new Response(JSON.stringify({
     created: Math.floor(Date.now() / 1000),
     data: works.map((item) => ({ url: item.url, ...(item.cover ? { cover_url: item.cover } : {}), ...(item.duration ? { duration: item.duration } : {}) })),
@@ -66,7 +129,9 @@ export function modelKnown(modelId) {
   // 宿主会加 `<provider>/` 前缀；但 apiId 自己也可能带 `/`（moonshot/kimi-k2.7-code），所以两种都试
   const bare = raw.replace(/^[^/]*\//, "")
   if (bare !== raw && hit(bare)) return true
-  if (/^[0-9a-f]{32}$/i.test(bare)) return true
+  // 32 位 publicId 也必须真的是本站媒体目录里的 ID：任意 hex 放行会让过期/手写 ID
+  // 白跑上游，最后只拿到 502；静态表未收录的新 ID 由 DDESIGN_DISCOVER 或更新表项处理。
+  if (/^[0-9a-f]{32}$/i.test(bare)) return MEDIA_BY_API_ID.has(bare)
   return MEDIA_MODELS.some((item) => item.name === bare)
 }
 
@@ -131,6 +196,10 @@ export async function parseMediaRequest(init) {
         clarity: strOf("clarity"),
         duration: strOf("duration"),
         seconds: strOf("seconds"),
+        response_format: strOf("response_format"),
+        mask: strOf("mask"),
+        enableAudio: strOf("enableAudio") ?? strOf("enable_audio"),
+        enableMultiShots: strOf("enableMultiShots") ?? strOf("enable_multi_shots"),
         image: pickStrings("image_url", "image_urls", "image", "images"),
         reference_images: pickStrings("reference_images"),
         // 视频接口字段：参考视频 / 显式首尾帧，字符串形态也要收（与 JSON 体同契约）
@@ -174,6 +243,8 @@ async function handleImage(credential, init) {
   const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
   if (!modelKnown(body.model)) return modelNotFound(body.model ?? "(空)")
+  if (body.mask) throw new DesignError("上游图片接口暂未公开 mask 字段，不能用 mask 局部重绘；请先不传 mask", { code: "UNSUPPORTED_PARAM", status: 400 })
+  const responseFormat = responseFormatOf(body)
   if (body.n !== undefined && body.n !== null && body.n !== "" && Number(String(body.n).normalize("NFKC")) < 1) {
     return new Response(JSON.stringify({ error: { type: "invalid_request", message: "n 至少是 1" } }), { status: 400, headers: { "content-type": "application/json" } })
   }
@@ -210,16 +281,21 @@ async function handleImage(credential, init) {
   // 请求张数与实回张数不符时如实标注，宿主/agent 可对账（可能少扣或多扣），不静默放行（audit-147 P3-2）。
   const returned = status.works.length
   const requested = task.params.count
-  return mediaResult(status.works, {
+  return await mediaResult(status.works, {
     cost: status.costPoint, params: task.params, refs: refs.length, requested, returned,
     ...(returned !== requested ? { warning: `请求 ${requested} 张，站点实际返回 ${returned} 张` } : {}),
-  })
+  }, { responseFormat, credential, signal: init?.signal })
 }
 
 async function handleVideo(credential, init) {
   const { body, files } = await parseMediaRequest(init)
   if (!body.prompt) return new Response(JSON.stringify({ error: { type: "invalid_request", message: "prompt 必填" } }), { status: 400, headers: { "content-type": "application/json" } })
   if (!modelKnown(body.model)) return modelNotFound(body.model ?? "(空)")
+  if (body.mask) throw new DesignError("视频接口不支持 mask", { code: "UNSUPPORTED_PARAM", status: 400 })
+  const responseFormat = responseFormatOf(body)
+  if (responseFormat === "b64_json") throw new DesignError("视频结果太大，不支持 b64_json；请使用 url", { code: "UNSUPPORTED_PARAM", status: 400 })
+  const enableAudio = boolOf(body.enableAudio ?? body.enable_audio)
+  const enableMultiShots = boolOf(body.enableMultiShots ?? body.enable_multi_shots)
   const apiId = apiIdOf(body.model ?? "")
   // D17：同一 publicId 同时属于 V2V 与 I2V 时，裸 id 无法确定规格，直接 400 要求带后缀（别静默落 V2V 规格）。
   const rawModel = bareModelName(body.model ?? "")
@@ -283,10 +359,12 @@ async function handleVideo(credential, init) {
     videoRefs,
     firstFrame: first?.fileId,
     lastFrame: last?.fileId,
+    enableAudio,
+    enableMultiShots,
     signal: init?.signal,
   })
   const status = await waitForTask(credential, task.publicId, { intervalMs: 3000, timeoutMs: 900000, signal: init?.signal })
-  return mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: imageRefs.length + videoRefs.length + (first ? 1 : 0) + (last ? 1 : 0) })
+  return await mediaResult(status.works, { cost: status.costPoint, params: task.params, refs: imageRefs.length + videoRefs.length + (first ? 1 : 0) + (last ? 1 : 0) }, { responseFormat, credential, signal: init?.signal })
 }
 
 /** 从一堆候选里取第一个真正有内容的素材：空字符串、空数组、`{}` 都算没有。 */

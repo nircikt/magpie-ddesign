@@ -10,7 +10,7 @@
 
 import { AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
-import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, CREDIT_WORDS, RATE_LIMIT_SIGNALS, isSceneQuotaExhausted, chatErrorResponse, isAbortError } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { readBalance, readUser } from "./points.mjs"
 import { apiIdOf } from "./models.mjs"
@@ -176,12 +176,15 @@ export function upstreamErrorFromText(text) {
     const message = rawMessage ?? "堆友返回了错误"
     const bad = Boolean(json.error) || json.success === false || byCode >= 400 || (numeric >= 400 && numeric < 600)
     if (!bad) return null
-    const sceneQuota = isSceneQuotaExhausted(message)
-    const status = byCode >= 400 ? byCode : numeric >= 400 && numeric < 600 ? numeric : sceneQuota ? 429 : 502
-    // 场景额度耗尽按通道级限流处理：429 + retry-after:60，不打 credit=exhausted（账号堆豆仍充足）。
-    return chatErrorResponse(status, String(message ?? "堆友返回了错误"), {
-      quota: isQuotaCode(rawCode),
-      credit: sceneQuota ? false : null,
+    const classified = classifyUpstreamFailure({
+      code: rawCode,
+      message,
+      status: byCode >= 400 ? byCode : numeric >= 400 && numeric < 600 ? numeric : 0,
+    })
+    // 分类结果是结构化的（kind/status/credit）；显示文案在 chatErrorResponse 里做中性化。
+    return chatErrorResponse(classified.status, classified.message, {
+      quota: classified.kind === "quota" || isQuotaCode(rawCode),
+      credit: classified.credit,
     })
   }
   for (const raw of candidates) {

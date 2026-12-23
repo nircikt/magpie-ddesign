@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.2.6 — 2026-12-24
+
+**批量修复 P1/P2/P3：显示语义、模型校验、错误分类、媒体参数、cost、并发与装机探测。**
+
+- **P1 显示**：今日到期从「80 个今天到期」改为「80 堆豆」；刷新动作同步；堆豆窗口显示「钱包余额」并注明上游场景额度独立；积分消耗改为「近 30 天已花」。
+- **P1 模型校验**：`modelKnown` 不再放行任意 32 位 hex，只认媒体表内 publicId；未知 ID 404，避免白跑上游。
+- **P1 错误分类**：新增 `classifyUpstreamFailure()`，解析 `businessCode:`/数字码/模型码/额度码/通道信号，输出结构化 `kind/status/credit`；`CE-*`/`PL-*`→404、`rate_limit_exceeded`/场景额度→429 且不打 credit、真实堆豆不足→429/402 + credit、未知业务码→502。`errorResponse` 也把场景额度统一成中性 429。
+- **P1 provider test**：`config.provider.ddesign.testPicks` 优先 `qwen4-max`/`gpt-6.1-sol`，避免宿主默认撞免费视频模型；新增 `scripts/verify-provider.mjs` 用显式 qwen4-max 探测，并区分「上游 429」与「模型选择 500」。
+- **P2 媒体**：`enableAudio`/`enableMultiShots` 透传布尔值；图片 `response_format:"b64_json"` 支持下载后 base64（32MB 上限）；视频 b64 与图片 `mask` 显式 400 `UNSUPPORTED_PARAM`，不再静默丢弃。
+- **P2 cost**：文本模型 `costIn/costOut` 映射为宿主 `cost: {input, output}`；媒体不伪造 cost。
+- **P3 并发**：默认仍 `maxConcurrency: 1`，新增 `DDESIGN_MAX_CONCURRENCY` 显式 opt-in（默认安全，不静默放大）。
+- **P3 重载竞态**：`verify-provider.mjs` 先等待 provider 出现在 `magpie providers`，再显式探测，避免刚重载时模型目录未刷新导致假 500。
+- **回归**：新增 `tests/plugin-improvements.test.mjs` 7 例；全量 240/240，`scripts/check.mjs` 71/0；含 `cost`/`testPicks`/b64/mask/并发/分类断言。
+
 ## 1.2.5 — 2026-12-24
 
 **修正 1.2.4 文案仍触发宿主「429 余额不足」显示与 30 分钟锁定的问题。**

@@ -59,6 +59,26 @@ function textModels() {
   return TEXT_MODELS.filter((model) => model.available)
 }
 
+function moneyOf(value) {
+  if (value == null || value === "") return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function costOf(model) {
+  const input = moneyOf(model.costIn)
+  const output = moneyOf(model.costOut)
+  if (input == null && output == null) return null
+  return { ...(input != null ? { input } : {}), ...(output != null ? { output } : {}) }
+}
+
+/** 宿主 provider test 的选模提示：优先已验证的文本模型，避免默认撞到免费视频模型。 */
+function testPicks() {
+  const available = textModels().map((model) => model.apiId)
+  const preferred = ["qwen4-max", "gpt-6.1-sol"].filter((id) => available.includes(id))
+  return preferred.length ? preferred : available.slice(0, 2)
+}
+
 /** 文本模型输入类别：按静态 vision 与动态 videoInput（live inputModalities）生成。 */
 function textInputModalities(model) {
   const input = ["text"]
@@ -80,6 +100,7 @@ export function configHook() {
         attachment: model.vision,
         reasoning: model.reasoning,
         tool_call: model.tools,
+        ...(costOf(model) ? { cost: costOf(model) } : {}),
       }
     }
     for (const model of MEDIA_MODELS) {
@@ -100,6 +121,7 @@ export function configHook() {
       website: existing.website || PROVIDER_WEBSITE,
       npm: existing.npm || SDK,
       api: existing.api || AGENT_BASE,
+      testPicks: existing.testPicks ?? testPicks(),
       models: { ...models, ...(existing.models ?? {}) },
     }
   }
@@ -156,6 +178,7 @@ export function modelsHook(fetcher = null) {
           output: { text: true, image: false, video: false, audio: false, pdf: false },
         },
         limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },
+        ...(costOf(model) ? { cost: costOf(model) } : {}),
       }
     }
     for (const model of media) {
