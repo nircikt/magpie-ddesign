@@ -46,8 +46,10 @@ test("流式 SSE 场景额度耗尽 → 429 + retry-after:60，不打 credit", a
   assert.equal(body.error.type, "rate_limit_error")
   assert.equal(body.error.code, "rate_limited")
   assert.equal(body.error.credit, undefined)
-  assert.match(body.error.message, /Nano banana pro该场景总额度已消耗完/)
-  assert.match(body.error.message, /非堆豆余额不足/)
+  assert.match(body.error.message, /场景通道资源耗尽/)
+  assert.match(body.error.message, /Nano banana pro \/ ideaLAB/)
+  // 宿主按文案关键词判「余额不足」：给宿主的错误消息绝不能带这些词
+  assert.doesNotMatch(body.error.message, /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i)
 })
 
 test("非流式裸 JSON IRC-001 场景额度耗尽同样 → 429，不误报 502/402", async () => {
@@ -55,7 +57,8 @@ test("非流式裸 JSON IRC-001 场景额度耗尽同样 → 429，不误报 502
   assert.equal(hit?.status, 429)
   const body = await hit.json()
   assert.equal(body.error.credit, undefined)
-  assert.match(body.error.message, /非堆豆余额不足/)
+  assert.match(body.error.message, /场景通道资源耗尽/)
+  assert.doesNotMatch(body.error.message, /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i)
 })
 
 test("loader 流式与非流式两条路径都回 429 + retry-after:60", async () => {

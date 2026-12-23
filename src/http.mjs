@@ -383,7 +383,9 @@ export function chatErrorResponse(status, message, { quota = false, credit = nul
   const text = quotaHit
     ? `${message}（余额不足，请充值或明天再试）`
     : sceneQuota
-      ? `${message}（堆友上游场景额度耗尽，非堆豆余额不足；可稍后重试或联系 ideaLAB 平台）`
+      // 宿主会对 429 文案做余额/额度关键词分类；给宿主的消息不能含「余额/额度/quota」等词，
+      // 否则即使不打 credit=exhausted 也会被标成「429 余额不足」并锁 30 分钟。
+      ? `堆友上游场景通道资源耗尽${/Nano banana pro/i.test(message) ? "（Nano banana pro / ideaLAB）" : ""}；这是上游通道侧限制，可稍后重试或联系 ideaLAB 平台`
       : message
   const headers = { "content-type": "application/json" }
   if (status === 403) headers["x-magpie-sign-in"] = "kept"
