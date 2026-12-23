@@ -206,7 +206,14 @@ const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE"
 export const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
 // 通道级限流（TPM/RPM/token 配额）：文案里常带 quota/额度，但账号余额没耗尽。
 // 命中这些信号时绝不打 credit=exhausted，否则健康账号会被宿主判成欠费（BUG #535 同型）。
-export const RATE_LIMIT_SIGNALS = /rate[_ -]?limit|too many requests|quota exceeded|allocated quota|token[_ -]?limit|\btpm\b|\brpm\b|throttl|限流|并发|频繁/i
+export const RATE_LIMIT_SIGNALS = /rate[_ -]?limit|too many requests|quota exceeded|allocated quota|token[_ -]?limit|\btpm\b|\brpm\b|throttl|限流|并发|频繁|总额度已消耗完|场景总额度/i
+// 上游 ideaLAB 的场景级额度耗尽（实测 `businessCode: Nano banana pro该场景总额度已消耗完`）：
+// 与堆豆钱包余额无关，也不是参数错误；按通道级限流回 429 + retry-after，别让宿主锁 10 分钟。
+export const SCENE_QUOTA_SIGNALS = /总额度已消耗完|场景总额度/i
+
+export function isSceneQuotaExhausted(message) {
+  return SCENE_QUOTA_SIGNALS.test(String(message ?? ""))
+}
 
 /** 只有这些码才代表「额度真的没了」；普通数字 429 是限流，不是欠费。 */
 export function isQuotaCode(value) {
@@ -372,7 +379,12 @@ export function chatErrorResponse(status, message, { quota = false, credit = nul
   const quotaHit = credit === false
     ? status === 402
     : status === 402 || (status === 429 && (quota || (CREDIT_WORDS.test(message) && !RATE_LIMIT_SIGNALS.test(message))))
-  const text = quotaHit ? `${message}（余额不足，请充值或明天再试）` : message
+  const sceneQuota = !quotaHit && isSceneQuotaExhausted(message)
+  const text = quotaHit
+    ? `${message}（余额不足，请充值或明天再试）`
+    : sceneQuota
+      ? `${message}（堆友上游场景额度耗尽，非堆豆余额不足；可稍后重试或联系 ideaLAB 平台）`
+      : message
   const headers = { "content-type": "application/json" }
   if (status === 403) headers["x-magpie-sign-in"] = "kept"
   if (status === 429) headers["retry-after"] = "60"

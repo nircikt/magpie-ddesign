@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.2.4 — 2026-12-24
+
+**修正上游「Nano banana pro 场景总额度已消耗完」被当通用 502、宿主锁 10 分钟的问题。**
+
+- **定位**：2026-12-23 23:20 起，d.design `/api/agent/v1/chat/completions` 在 HTTP 200 内回
+  `data:{"error":{"message":"businessCode: Nano banana pro该场景总额度已消耗完，请联系ideaLAB平台","type":"invalid_request_error"},"type":"error"}`（非流式是 `{"code":"IRC-001","success":false,...}`）。
+  与插件版本无关：1.2.3 装机后 09:17–22:54 连续 169 次 200，23:20 才突然开始；最小请求体、代理与直连、qwen4-max / gpt-6.1-sol、流式与非流式全部同样报错；
+  `/api/user/getUser`、`/api/point/getPoint` 仍 200（余额 180 堆豆），登录态健康。
+- **修（错误语义）**：`isSceneQuotaExhausted` 识别「总额度已消耗完 / 场景总额度」并纳入 `RATE_LIMIT_SIGNALS`；
+  `upstreamErrorFromText` 把这类上游场景额度耗尽归一成 **429 + `retry-after: 60` + `rate_limit_error`**，不改 `credit: exhausted`，
+  文案明确「堆友上游场景额度耗尽，非堆豆余额不足；可稍后重试或联系 ideaLAB 平台」。
+  宿主从「502 失败 · 10 分钟后恢复」变为 1 分钟级退避，不再误判余额不足或登录失效。
+- **回归**：新增 `tests/scene-quota.test.mjs` 5 例（流式 SSE / 非流式 IRC-001 / loader 双路径 / 普通 502 与真实堆豆不足不误伤）；
+  变异关闭场景额度分支 → 3 例转红，恢复全绿。全量 `node --test` **233/233**，`scripts/check.mjs` **71/0**。
+
 ## 1.2.3 — 2026-12-23
 
 **CI 升级到 node24 运行时的 action 新版（无插件代码改动）。**
