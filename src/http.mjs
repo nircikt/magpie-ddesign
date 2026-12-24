@@ -237,6 +237,20 @@ export function isChannelEconomyRejection(text, code = "") {
   return CHANNEL_ECONOMY_SIGNALS.test(String(text ?? ""))
 }
 
+// 经济档的单次请求预算错误（2026-12-25 实测文案）：
+//   「max_completion_tokens 超过允许范围」/「输入与输出 token 总上限超过限制」/「消息内容超过 token 上限」
+// 这些是请求级参数问题（输入或输出预算超了），不是上游故障：必须报 400 让宿主压缩/改参数，
+// 报 502 会让宿主按 5xx 冷却 10 分钟 —— 这正是「插件测试成功、路由里一直限速」的直接原因。
+export const CONTEXT_LIMIT_SIGNALS = /max_completion_tokens 超过允许范围|输入与输出 token 总上限超过限制|消息内容超过 token 上限|context length exceeded|maximum context|token limit exceeded/i
+
+export function isContextLimitRejection(text) {
+  return CONTEXT_LIMIT_SIGNALS.test(String(text ?? ""))
+}
+
+export function contextLimitMessage() {
+  return "堆友这条渠道单次请求总预算约 64K token（输入+输出合计）；本次超出，插件已自动压低输出预算，仍超请压缩对话后重试"
+}
+
 /** 上游正文里常见的 `businessCode: CE-001` / `businessCode: rate_limit_exceeded`。 */
 export function businessCodeOf(message) {
   const match = /(?:^|[\s,;])businessCode:\s*([A-Za-z0-9_-]+)/i.exec(String(message ?? ""))
@@ -291,6 +305,10 @@ export function classifyUpstreamFailure({ code = "", message = "", status = 0 } 
   // 不让宿主把它当上游故障退避，也不打 credit。
   if (isChannelEconomyRejection(text, effectiveCode)) {
     return { kind: "channel_economy", status: 400, credit: false, message: channelEconomyMessage() }
+  }
+  // 单次请求预算超限（输入+输出 > 64K / output 超上限）：请求级 400，别让宿主按 5xx 冷却。
+  if (isContextLimitRejection(text)) {
+    return { kind: "request", status: 400, credit: false, message: contextLimitMessage() }
   }
   if (effectiveCode === "SIGN_IN_REQUIRED" || effectiveCode === "NO_COOKIE" || byCode === 401 || explicit === 401) {
     return { kind: "auth", status: 401, credit: false, message: text }

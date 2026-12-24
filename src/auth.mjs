@@ -9,9 +9,9 @@
 // 用量/动作/签到在 usage.mjs，图片/视频请求处理在 media-handlers.mjs（下方原样重导出，导入面不变）。
 
 import { createHash } from "node:crypto"
-import { AGENT_BASE, WEB_BASE } from "./context.mjs"
+import { AGENT_BASE, WEB_BASE, ECONOMY_OUTPUT_TOKENS } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
-import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError, isChannelEconomyRejection, channelEconomyMessage } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError, isChannelEconomyRejection, channelEconomyMessage, isContextLimitRejection } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { readBalance, readUser } from "./points.mjs"
 import { apiIdOf } from "./models.mjs"
@@ -429,13 +429,19 @@ export function loaderHook(fetcher = null) {
           const economyHit = channelEconomyState(credential)
           const hasModelField = Boolean(parsedBody?.model)
           let includeModel = hasModelField && !economyHit
-          const bodyWithModel = requestBody
-          let bodyWithoutModel = requestBody
-          if (hasModelField) {
-            const stripped = { ...parsedBody }
-            delete stripped.model
-            delete stripped.modelId
-            bodyWithoutModel = JSON.stringify(stripped)
+          // 经济档单次预算只有约 64K token：输出参数先钳到安全值（宿主可能按旧的上报值发 65K/128K）。
+          // 上游仍报「总上限」时再降到 4096 重试一次；两次都被拒才如实报 400。
+          let outputCap = ECONOMY_OUTPUT_TOKENS
+          let limitRetryAllowed = true
+          const buildBody = (withModel) => {
+            if (!parsedBody) return requestBody
+            const body = { ...parsedBody }
+            if (!withModel) { delete body.model; delete body.modelId }
+            for (const field of ["max_completion_tokens", "max_tokens"]) {
+              const value = Number(body[field])
+              if (body[field] != null && Number.isFinite(value) && value > outputCap) body[field] = outputCap
+            }
+            return JSON.stringify(body)
           }
           let servedModel = economyHit?.servedModel ?? ""
           const modelHint = () => (includeModel ? requestedModel || parsedBody?.model : servedModel || requestedModel || parsedBody?.model)
@@ -462,7 +468,7 @@ export function loaderHook(fetcher = null) {
             const response = await fetcherOf(credential)(`${AGENT_BASE}/chat/completions`, {
               method: "POST",
               headers,
-              body: includeModel ? bodyWithModel : bodyWithoutModel,
+              body: buildBody(includeModel),
               signal: init?.signal,
             })
             if (response.status === 401) {
@@ -472,6 +478,7 @@ export function loaderHook(fetcher = null) {
             if (!response.ok) {
               const detail = await readTextWithIdle(response, 15_000).catch(() => "")
               if (isChannelEconomyRejection(detail) && markEconomy(detail)) continue
+              if (isContextLimitRejection(detail) && limitRetryAllowed) { limitRetryAllowed = false; outputCap = 4096; continue }
               return chatErrorResponse(response.status, `堆友返回 ${response.status}${detail ? `：${String(detail).slice(0, 300)}` : ""}`)
             }
             // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
@@ -480,6 +487,7 @@ export function loaderHook(fetcher = null) {
             if (!wantStream) {
               const text = await readTextWithIdle(response)
               if (isChannelEconomyRejection(text) && markEconomy(text)) continue
+              if (isContextLimitRejection(text) && limitRetryAllowed) { limitRetryAllowed = false; outputCap = 4096; continue }
               const broken = upstreamErrorFromText(text)
               if (broken) return broken
               const payload = readChatPayload(text)
@@ -498,6 +506,7 @@ export function loaderHook(fetcher = null) {
             if (!/text\/event-stream/i.test(ctype)) {
               const text = await readTextWithIdle(response)
               if (isChannelEconomyRejection(text) && markEconomy(text)) continue
+              if (isContextLimitRejection(text) && limitRetryAllowed) { limitRetryAllowed = false; outputCap = 4096; continue }
               const broken = upstreamErrorFromText(text)
               if (broken) return broken
               const payload = readChatPayload(text)
@@ -521,7 +530,7 @@ export function loaderHook(fetcher = null) {
             let acc = ""
             let sawContent = false
             let streamDone = false
-            let retryEconomy = false
+            let retrySameRequest = false
             let cur = await readWithIdle(reader)
             for (;;) {
               if (cur.value) { buffered.push(cur.value); acc += decoder.decode(cur.value, { stream: true }) }
@@ -529,7 +538,14 @@ export function loaderHook(fetcher = null) {
               // 若先走 upstreamErrorFromText 会把它当 502 上抛（本 bug 的直接原因）。
               if (isChannelEconomyRejection(acc) && markEconomy(acc)) {
                 await reader.cancel().catch(() => {})
-                retryEconomy = true
+                retrySameRequest = true
+                break
+              }
+              if (isContextLimitRejection(acc) && limitRetryAllowed) {
+                await reader.cancel().catch(() => {})
+                limitRetryAllowed = false
+                outputCap = 4096
+                retrySameRequest = true
                 break
               }
               // 错误判据必须先于内容判据：错误帧与内容帧落在同一网络块时，
@@ -546,7 +562,7 @@ export function loaderHook(fetcher = null) {
               if (cur.done) { streamDone = true; break }
               cur = await readWithIdle(reader)
             }
-            if (retryEconomy) continue
+            if (retrySameRequest) continue
             if (!sawContent) {
               await reader.cancel().catch(() => {})
               return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")

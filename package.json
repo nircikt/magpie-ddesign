@@ -1,6 +1,6 @@
 {
   "name": "magpie-ddesign",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "magpie plugin for 堆友 D.DESIGN：浏览器登录、模型接入、图片与视频生成、每日签到与活动任务。纯供应商反代，不注册 MCP 工具。",
   "type": "module",
   "main": "./index.mjs",

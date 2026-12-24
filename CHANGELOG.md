@@ -1,5 +1,26 @@
 # 更新记录
 
+## 1.2.8 — 2026-12-25
+
+**修复「插件测试成功、路由里一直 502 · 10 分钟后恢复」——经济档渠道的单次请求只有约 64K token 预算。**
+
+- **定位（活体二分，2026-12-25 05:5x）**：`usage.jsonl` 里 dsh 的真实回合（`req: group/45`）两条错误：
+  `qwen4-max` → 「输入与输出 token 总上限超过限制」；`gpt-6.1-sol` → 「max_completion_tokens 超过允许范围」。
+  直连上游受控测试（经济档实际模型 `qwen3.8-max`，maxContext 990998 / maxOutput 65536）：
+  - `input_tokens + max_completion_tokens <= 65536`：`in=25067 + mct=32768` → 200；`in=66 + mct=65535` → 拒（「总上限」）；
+  - `max_completion_tokens > 65536`（65537/128000）→「超过允许范围」；
+  - 输入再大（30 万字符）→「消息内容超过 token 上限」。
+  ⇒ 不是账号、不是路由、不是 1.2.7 回归：插件按静态表上报 qwen4-max `output=65536`、gpt-6.1-sol `output=128000`，
+  宿主照此发输出预算，而经济档实际只给 65536 的**输入+输出总预算**，于是每个真回合都被拒；
+  插件又把这两条归成 502，宿主按 5xx 冷却 10 分钟 → 表现为「测试成功但一直限速」。
+- **修（上报能力）**：`src/context.mjs` 新增 `ECONOMY_TOTAL_TOKENS=65536` / `ECONOMY_INPUT_TOKENS=57344` / `ECONOMY_OUTPUT_TOKENS=8192`；
+  `src/hooks.mjs` 的 config 与 provider.models 两处文本模型 `limit` 都收敛到该预算（57,344 上下文 + 8,192 输出），
+  宿主才会先压缩上下文，而不是发一个必被拒的请求。
+- **修（请求侧兜底）**：loader 把 `max_completion_tokens` / `max_tokens` 钳到 8,192；上游仍报预算类错误时降到 4,096 重试一次。
+- **修（错误语义）**：`isContextLimitRejection()` 识别三条预算文案，`classifyUpstreamFailure` 归 `request` → **400 invalid_request_error**（不 502、不冷却、不带 retry-after），文案说明「单次约 64K token 预算，请压缩对话」。
+- **回归**：新增 `tests/context-budget.test.mjs` 5 例；`tests/audit24.test.mjs` 的 limit 断言同步为收敛后的值；全量 **249/249**、`scripts/check.mjs` **71/0**。
+- **注意**：上游按 token 扣堆豆，大输入会消耗更多堆豆（余额不足时上游回「堆豆不足，请充值后再试」，属账号额度非插件故障）。
+
 ## 1.2.7 — 2026-12-25
 
 **修复「qwen4-max 通过 OpenAI 协议没有响应：502 · 此接口由服务端选模，请移除 model 和 modelId 参数」。**

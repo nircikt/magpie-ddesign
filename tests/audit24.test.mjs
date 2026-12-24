@@ -307,7 +307,9 @@ test("O1 动态目录：live inputModalities 带 video 时 capabilities.input.vi
   }
   const entries = await modelsHook(fetcher)({}, { auth: authOf("sid=dynamic-hooks-audit24") })
   const flash = entries["qwen3.8-flash"]
-  assert.equal(flash.limit.context, 321000)
+  // 经济档渠道单次预算约 64K token：对外 limit 收敛到 ECONOMY_INPUT_TOKENS（见 context.mjs），
+  // 真实 321000 不再上报，否则宿主会发一个必被上游拒的大请求。
+  assert.equal(flash.limit.context, 57344)
   assert.equal(flash.capabilities.input.video, true)
   assert.equal(flash.capabilities.input.image, true)
   const other = entries["qwen4-max"]

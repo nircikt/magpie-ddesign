@@ -11,6 +11,17 @@ export const LOGIN_URL = `${WEB_BASE}/`
 export const ACTIVITY_URL = `${WEB_BASE}/activity/vip`
 export const DAILY_CHECKIN_ACTION = "EVERYDAY_LOGIN"
 
+// ── 渠道经济档（服务端选模）的单次请求预算 ────────────────────────────────
+// 2026-12-25 实测（经济档实际模型 qwen3.8-max，maxContext 990998 / maxOutput 65536）：
+//   `input_tokens + max_completion_tokens <= 65536`，否则 HTTP 200 回
+//   「输入与输出 token 总上限超过限制」；`max_completion_tokens > 65536` 回
+//   「max_completion_tokens 超过允许范围」；单条消息再大回「消息内容超过 token 上限」。
+// 所以对宿主要如实上报这个小预算（否则宿主不会压缩上下文，发出去必被拒），
+// 请求路径再按这个预算钳制输出参数兜底。
+export const ECONOMY_TOTAL_TOKENS = 65_536
+export const ECONOMY_INPUT_TOKENS = 57_344
+export const ECONOMY_OUTPUT_TOKENS = 8_192
+
 export const API = {
   user: "/api/user/getUser",
   point: "/api/point/getPoint",

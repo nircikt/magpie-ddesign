@@ -17,7 +17,7 @@
 //   ⑤ limit.context 写 0/1 会被宿主当成坏值，媒体模型改用该模型自己的 promptMax
 //      （图片 2000、视频 5000），limit.output 保持 1。
 
-import { AGENT_BASE, PROVIDER, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
+import { AGENT_BASE, PROVIDER, PROVIDER_NAME, PROVIDER_WEBSITE, ECONOMY_INPUT_TOKENS, ECONOMY_OUTPUT_TOKENS } from "./context.mjs"
 import { MEDIA_MODELS, TEXT_MODELS } from "./models.mjs"
 import { readCredential } from "./credential.mjs"
 import { withFetcher } from "./fetch-impl.mjs"
@@ -59,6 +59,16 @@ function textModels() {
   return TEXT_MODELS.filter((model) => model.available)
 }
 
+/** 文本模型的对外 limit：经济档渠道单次请求只有约 64K token 预算（输入+输出），
+ *  上报真实 99 万/105 万会让宿主把上下文压到接近上限、再要 65K~128K 输出，请求必被上游拒。
+ *  这里按经济档预算收敛；上游若放开客户端选模，改这两个常量即可恢复。 */
+function textLimitOf(model) {
+  return {
+    context: Math.max(1, Math.min(model.context, ECONOMY_INPUT_TOKENS)),
+    output: Math.max(1, Math.min(model.output, ECONOMY_OUTPUT_TOKENS)),
+  }
+}
+
 function moneyOf(value) {
   if (value == null || value === "") return null
   const number = Number(value)
@@ -93,9 +103,10 @@ export function configHook() {
     const existing = config.provider[PROVIDER] ?? {}
     const models = {}
     for (const model of textModels()) {
+      const limit = textLimitOf(model)
       models[model.apiId] = {
         name: model.name,
-        limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },
+        limit,
         modalities: { input: textInputModalities(model), output: ["text"] },
         attachment: model.vision,
         reasoning: model.reasoning,
@@ -162,6 +173,7 @@ export function modelsHook(fetcher = null) {
     const { text, media } = await refreshCatalog(fetcher, ctx)
     const entries = {}
     for (const model of text) {
+      const limit = textLimitOf(model)
       entries[model.apiId] = {
         id: model.apiId,
         name: model.name,
@@ -177,7 +189,7 @@ export function modelsHook(fetcher = null) {
           input: { text: true, image: model.vision, audio: false, video: Boolean(model.videoInput), pdf: false },
           output: { text: true, image: false, video: false, audio: false, pdf: false },
         },
-        limit: { context: Math.max(1, model.context), output: Math.max(1, model.output) },
+        limit,
         ...(costOf(model) ? { cost: costOf(model) } : {}),
       }
     }
