@@ -8,9 +8,10 @@
 // 拆分后本文件只保留：登录（浏览器 / 粘贴 Cookie）与 chat 转发；
 // 用量/动作/签到在 usage.mjs，图片/视频请求处理在 media-handlers.mjs（下方原样重导出，导入面不变）。
 
+import { createHash } from "node:crypto"
 import { AGENT_BASE, WEB_BASE } from "./context.mjs"
 import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
-import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError } from "./http.mjs"
+import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError, isChannelEconomyRejection, channelEconomyMessage } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { readBalance, readUser } from "./points.mjs"
 import { apiIdOf } from "./models.mjs"
@@ -169,7 +170,8 @@ export function upstreamErrorFromText(text) {
     const terminal = terminalErrorOf(json)
     if (terminal) return terminal
     if (Array.isArray(json.choices) && !isEmptyReply([json])) return null
-    const rawCode = json.code ?? json.status ?? 0
+    // 上游错误帧把业务码放在 errorCode（如 CHAT_MODEL_NOT_ALLOWED），老信封用 code/status。
+    const rawCode = json.errorCode ?? json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
     const numeric = Number(rawCode)
     const rawMessage = json.message ?? json.msg ?? json.error?.message ?? (typeof json.error === "string" ? json.error : null)
@@ -242,6 +244,57 @@ function replayStream(buffered, reader, done) {
 // 上游首字节之后挂死（不再吐任何字节）时，裸 await reader.read() 会永远等下去。
 // 站点正常时会发 ping/heartbeat，120 秒一个字节都没有基本就是死流。
 const STREAM_IDLE_MS = 120_000
+
+// ── 渠道经济档（服务端选模）──────────────────────────────────────────────
+// 2026-12-25 实测：d.design 的 Agent 渠道（网页 Cookie 会话）对 `model` / `modelId`
+// 直接回 HTTP 200 + `event:error` + errorCode=CHAT_MODEL_NOT_ALLOWED
+//   「此接口由服务端选模，请移除 model 和 modelId 参数」
+// 站点自己的 agent SDK 在这条渠道也 delete body.model/modelId（usesChannelEconomyChat）,
+// 服务端随后选经济档模型（实测 qwen3.8-max）。
+// 插件按账号记忆一次：首次命中就剥 model 重发；之后同账号直接不带 model，不再白撞一次。
+const ECONOMY_TTL_MS = 30 * 60_000
+const economyAccounts = new Map()
+
+function accountKeyOf(credential) {
+  const cookie = String(credential?.cookie ?? "")
+  if (!cookie) return ""
+  return createHash("sha256").update(cookie).digest("hex").slice(0, 16)
+}
+
+/** 该账号当前是否已被判定为「服务端选模」渠道；命中返回记录，否则 null。 */
+export function channelEconomyState(credential) {
+  const key = accountKeyOf(credential)
+  if (!key) return null
+  const hit = economyAccounts.get(key)
+  if (!hit) return null
+  if (Date.now() - hit.at > ECONOMY_TTL_MS) {
+    economyAccounts.delete(key)
+    return null
+  }
+  return hit
+}
+
+/** 记录「该渠道由服务端选模」，可带上观察到的服务端模型名。 */
+export function rememberChannelEconomy(credential, servedModel = "") {
+  const key = accountKeyOf(credential)
+  if (!key) return
+  const previous = economyAccounts.get(key)
+  economyAccounts.set(key, {
+    at: Date.now(),
+    servedModel: String(servedModel || previous?.servedModel || ""),
+  })
+}
+
+/** 测试用：清空渠道记忆，避免用例之间串扰。 */
+export function resetChannelEconomy() {
+  economyAccounts.clear()
+}
+
+/** SSE/JSON 文本里服务端实际选用的模型名（首个出现的 model 字段）。 */
+function servedModelOf(text) {
+  const match = /"model"\s*:\s*"([^"]+)"/.exec(String(text ?? ""))
+  return match ? match[1] : ""
+}
 export function readWithIdle(reader, idleMs = STREAM_IDLE_MS) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -371,87 +424,144 @@ export function loaderHook(fetcher = null) {
           // OpenAI 契约：缺省 stream 即非流式。解析不出 JSON 体时保持旧默认（流式），不误伤透传体。
           const wantStream = parsedBody ? parsedBody.stream === true : true
           if (wantStream) headers.set("accept", "text/event-stream")
-          const response = await fetcherOf(credential)(`${AGENT_BASE}/chat/completions`, {
-            method: "POST",
-            headers,
-            body: requestBody,
-            signal: init?.signal,
-          })
-          if (response.status === 401) {
-            await response.body?.cancel?.().catch(() => {})
-            return chatErrorResponse(401, "堆友登录已失效，请在 magpie 里重新登录。")
+          // 渠道经济档（服务端选模）：已被判定的账号直接不带 model；否则先按用户选择发，
+          // 被上游以 CHAT_MODEL_NOT_ALLOWED 拒绝后剥掉 model/modelId 重发一次（首个请求未生成内容）。
+          const economyHit = channelEconomyState(credential)
+          const hasModelField = Boolean(parsedBody?.model)
+          let includeModel = hasModelField && !economyHit
+          const bodyWithModel = requestBody
+          let bodyWithoutModel = requestBody
+          if (hasModelField) {
+            const stripped = { ...parsedBody }
+            delete stripped.model
+            delete stripped.modelId
+            bodyWithoutModel = JSON.stringify(stripped)
           }
-          if (!response.ok) {
-            const detail = await readTextWithIdle(response, 15_000).catch(() => "")
-            return chatErrorResponse(response.status, `堆友返回 ${response.status}${detail ? `：${String(detail).slice(0, 300)}` : ""}`)
+          let servedModel = economyHit?.servedModel ?? ""
+          const modelHint = () => (includeModel ? requestedModel || parsedBody?.model : servedModel || requestedModel || parsedBody?.model)
+          // 只在「这一轮仍带 model」时允许一次经济档重发，避免无限循环。
+          let economyRetryAllowed = includeModel
+          const markEconomy = (raw) => {
+            if (!economyRetryAllowed) return false
+            economyRetryAllowed = false
+            includeModel = false
+            servedModel = servedModel || servedModelOf(raw)
+            rememberChannelEconomy(credential, servedModel)
+            return true
           }
-          // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
-          // 流式请求要过滤掉开头的 event:meta 事件，宿主才能解析。
-          const ctype = String(response.headers.get("content-type") ?? "")
-          if (!wantStream) {
-            const text = await readTextWithIdle(response)
-            const broken = upstreamErrorFromText(text)
-            if (broken) return broken
-            const payload = readChatPayload(text)
-            if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            // 空回复先判再构造，别白造一个马上丢弃的 Response（audit-149 B9）。
-            if (isEmptyReply(payload)) {
-              return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
-            }
-            return jsonFromPayload(payload, requestedModel || parsedBody?.model)
+          const tagEconomy = (response) => {
+            if (!economyHit && economyRetryAllowed) return response
+            try {
+              response.headers.set("x-ddesign-model-source", "server")
+              if (requestedModel) response.headers.set("x-ddesign-requested-model", requestedModel)
+              if (servedModel) response.headers.set("x-ddesign-served-model", servedModel)
+            } catch {}
+            return response
           }
-          if (!/text\/event-stream/i.test(ctype)) {
-            const text = await readTextWithIdle(response)
-            const broken = upstreamErrorFromText(text)
-            if (broken) return broken
-            const payload = readChatPayload(text)
-            if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
-            if (isEmptyReply(payload)) {
-              return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
-            }
-            return sseFromPayload(payload, requestedModel || parsedBody?.model)
-          }
-          // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
-          // 是就换成错误响应，别把错误当正文透传。
-          const reader = response.body.getReader()
-          // 空回复检测：流式与非流式同口径。peek 到首个内容帧或流结束；全程无内容
-          // （空体 / meta-only / 全空 delta）→ 502，别给宿主 200 空流假成功（audit-141 P3-3）。
-          const decoder = new TextDecoder()
-          const buffered = []
-          let acc = ""
-          let sawContent = false
-          let streamDone = false
-          let cur = await readWithIdle(reader)
           for (;;) {
-            if (cur.value) { buffered.push(cur.value); acc += decoder.decode(cur.value, { stream: true }) }
-            // 错误判据必须先于内容判据：错误帧与内容帧落在同一网络块时，
-            // 先判内容会 break 短路掉错误，给宿主 200 假成功（非流式同响应是 4xx）（audit-143 P2-1）。
-            const broken = upstreamErrorFromText(acc)
-            if (broken) { await reader.cancel().catch(() => {}); return broken }
-            const payload = readChatPayload(acc)
-            if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
-            // 一直只发 meta/空帧的上游：preview 缓冲无限涨会打爆宿主内存，超过 1MiB 判空回复（audit-24 D21）。
-            if (!sawContent && acc.length > 1024 * 1024) {
-              await reader.cancel().catch(() => {})
-              return chatErrorResponse(502, "堆友只返回了元数据/空帧，没有模型输出，可以重试一次")
+            const response = await fetcherOf(credential)(`${AGENT_BASE}/chat/completions`, {
+              method: "POST",
+              headers,
+              body: includeModel ? bodyWithModel : bodyWithoutModel,
+              signal: init?.signal,
+            })
+            if (response.status === 401) {
+              await response.body?.cancel?.().catch(() => {})
+              return chatErrorResponse(401, "堆友登录已失效，请在 magpie 里重新登录。")
             }
-            if (cur.done) { streamDone = true; break }
-            cur = await readWithIdle(reader)
+            if (!response.ok) {
+              const detail = await readTextWithIdle(response, 15_000).catch(() => "")
+              if (isChannelEconomyRejection(detail) && markEconomy(detail)) continue
+              return chatErrorResponse(response.status, `堆友返回 ${response.status}${detail ? `：${String(detail).slice(0, 300)}` : ""}`)
+            }
+            // 上游的 content-type 恒为 text/event-stream：非流式请求要聚合成 JSON，
+            // 流式请求要过滤掉开头的 event:meta 事件，宿主才能解析。
+            const ctype = String(response.headers.get("content-type") ?? "")
+            if (!wantStream) {
+              const text = await readTextWithIdle(response)
+              if (isChannelEconomyRejection(text) && markEconomy(text)) continue
+              const broken = upstreamErrorFromText(text)
+              if (broken) return broken
+              const payload = readChatPayload(text)
+              if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
+              // 空回复先判再构造，别白造一个马上丢弃的 Response（audit-149 B9）。
+              if (isEmptyReply(payload)) {
+                return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+              }
+              // 服务端选模时把观察到的模型名记下来，下次请求的响应头/记忆都更准确。
+              if (!includeModel) {
+                servedModel = servedModel || servedModelOf(text)
+                if (servedModel) rememberChannelEconomy(credential, servedModel)
+              }
+              return tagEconomy(jsonFromPayload(payload, modelHint()))
+            }
+            if (!/text\/event-stream/i.test(ctype)) {
+              const text = await readTextWithIdle(response)
+              if (isChannelEconomyRejection(text) && markEconomy(text)) continue
+              const broken = upstreamErrorFromText(text)
+              if (broken) return broken
+              const payload = readChatPayload(text)
+              if (!payload.length) return errorResponse(new Error("堆友返回了无法解析的内容"), "堆友返回了无法解析的内容")
+              if (isEmptyReply(payload)) {
+                return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+              }
+              if (!includeModel) {
+                servedModel = servedModel || servedModelOf(text)
+                if (servedModel) rememberChannelEconomy(credential, servedModel)
+              }
+              return tagEconomy(sseFromPayload(payload, modelHint()))
+            }
+            // 流式：先看首块是不是错误帧（上游 5xx/额度不足时常先吐一个 JSON 再断流），
+            // 是就换成错误响应，别把错误当正文透传。
+            const reader = response.body.getReader()
+            // 空回复检测：流式与非流式同口径。peek 到首个内容帧或流结束；全程无内容
+            // （空体 / meta-only / 全空 delta）→ 502，别给宿主 200 空流假成功（audit-141 P3-3）。
+            const decoder = new TextDecoder()
+            const buffered = []
+            let acc = ""
+            let sawContent = false
+            let streamDone = false
+            let retryEconomy = false
+            let cur = await readWithIdle(reader)
+            for (;;) {
+              if (cur.value) { buffered.push(cur.value); acc += decoder.decode(cur.value, { stream: true }) }
+              // 渠道经济档要先于错误判据：上游把「请移除 model」放在 event:error 帧里，
+              // 若先走 upstreamErrorFromText 会把它当 502 上抛（本 bug 的直接原因）。
+              if (isChannelEconomyRejection(acc) && markEconomy(acc)) {
+                await reader.cancel().catch(() => {})
+                retryEconomy = true
+                break
+              }
+              // 错误判据必须先于内容判据：错误帧与内容帧落在同一网络块时，
+              // 先判内容会 break 短路掉错误，给宿主 200 假成功（非流式同响应是 4xx）（audit-143 P2-1）。
+              const broken = upstreamErrorFromText(acc)
+              if (broken) { await reader.cancel().catch(() => {}); return broken }
+              const payload = readChatPayload(acc)
+              if (payload.length && !isEmptyReply(payload)) { sawContent = true; break }
+              // 一直只发 meta/空帧的上游：preview 缓冲无限涨会打爆宿主内存，超过 1MiB 判空回复（audit-24 D21）。
+              if (!sawContent && acc.length > 1024 * 1024) {
+                await reader.cancel().catch(() => {})
+                return chatErrorResponse(502, "堆友只返回了元数据/空帧，没有模型输出，可以重试一次")
+              }
+              if (cur.done) { streamDone = true; break }
+              cur = await readWithIdle(reader)
+            }
+            if (retryEconomy) continue
+            if (!sawContent) {
+              await reader.cancel().catch(() => {})
+              return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
+            }
+            // 上游异常：stream:true 却回裸 JSON（无任何 data: 行）。按 SSE 透传宿主会解析出 0 事件，
+            // 这里聚合成规范 SSE（与非流式同口径），别给假流（audit-145 P3-8）。
+            if (!/(^|\n)[ \t]*data:/i.test(acc)) {
+              await reader.cancel().catch(() => {})
+              return tagEconomy(sseFromPayload(readChatPayload(acc), modelHint()))
+            }
+            return tagEconomy(new Response(filterSseStream(replayStream(buffered, reader, streamDone)), {
+              status: 200,
+              headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+            }))
           }
-          if (!sawContent) {
-            await reader.cancel().catch(() => {})
-            return chatErrorResponse(502, "堆友返回了空回复（模型没有输出内容），可以重试一次")
-          }
-          // 上游异常：stream:true 却回裸 JSON（无任何 data: 行）。按 SSE 透传宿主会解析出 0 事件，
-          // 这里聚合成规范 SSE（与非流式同口径），别给假流（audit-145 P3-8）。
-          if (!/(^|\n)[ \t]*data:/i.test(acc)) {
-            await reader.cancel().catch(() => {})
-            return sseFromPayload(readChatPayload(acc), requestedModel || parsedBody?.model)
-          }
-          return new Response(filterSseStream(replayStream(buffered, reader, streamDone)), {
-            status: 200,
-            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
-          })
         } catch (error) {
           // 用户取消：499 cancelled，不报成上游 502（audit-24 D5）。
           if (init?.signal?.aborted || isAbortError(error)) {

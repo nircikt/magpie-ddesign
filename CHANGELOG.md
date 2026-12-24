@@ -1,5 +1,24 @@
 # 更新记录
 
+## 1.2.7 — 2026-12-25
+
+**修复「qwen4-max 通过 OpenAI 协议没有响应：502 · 此接口由服务端选模，请移除 model 和 modelId 参数」。**
+
+- **定位（活体证据）**：2026-12-25 00:39 起，`d.design/api/agent/v1/chat/completions` 对带 `model` / `modelId` 的请求一律回
+  `HTTP 200 + event:error` + `{"success":false,"errorCode":"CHAT_MODEL_NOT_ALLOWED","message":"此接口由服务端选模，请移除 model 和 modelId 参数"}`；
+  同一凭据、同一 URL、不带 `model` 的最小请求正常出字，服务端选定 `qwen3.8-max`。
+  站内 agent SDK（`adic-next`）的 `usesChannelEconomyChat()` 对 `channelCode=DDESIGN/DDESIGN_PRO`（网页 Cookie 会话）同样会
+  `delete body.model/modelId`，并 warn「当前渠道由服务端选择经济档，已忽略 model 和 modelId」——**这是上游渠道策略改版，不是登录、堆豆额度或插件路由故障**。
+- **修（加载器）**：识别 `CHAT_MODEL_NOT_ALLOWED` / 「服务端选模」后，剥掉 `model`/`modelId` 重发一次（首个请求被上游立即拒绝、未生成内容、不计费），
+  起逐账号记忆（30 分钟 TTL）：之后同账号直接按服务端选模发送，不再每次白撞；上游恢复客户端选模后记忆自然过期，自动回到按模型路由。
+- **修（真实性）**：非流式与聚合流式的响应 `model` 以上游实际选用的模型为准（实测 `qwen3.8-max`），不再用请求名覆盖；
+  响应带 `x-ddesign-model-source: server`、`x-ddesign-requested-model`、`x-ddesign-served-model` 三个诊断头。
+- **修（错误 IR）**：`upstreamErrorFromText` 采集错误帧的 `errorCode` 字段（旧代码只认 `code`/`status`，导致该错误被当通用 502）；
+  `classifyUpstreamFailure` 新增 `channel_economy` → 400 + 中性文案（不含余额/额度词），即使重发也失败也不会被宿主当上游故障退避或误判欠费。
+- **回归**：新增 `tests/channel-economy.test.mjs` 4 例（非流式剥 model 重发 / 记忆生效只发一次 / 流式不穿透成 502 / 普通错误不误重发）；
+  全量 **244/244**，`scripts/check.mjs` **71/0**。
+- **活体**：修复后用真实凭据直连源码 loader，`ddesign/qwen4-max` 非流式 200（3.2s，`model: qwen3.8-max`，正文「正常」）、流式 200（2.4s，SSE 全流到 `[DONE]`）。
+
 ## 1.2.6 — 2026-12-24
 
 **批量修复 P1/P2/P3：显示语义、模型校验、错误分类、媒体参数、cost、并发与装机探测。**

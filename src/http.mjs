@@ -220,6 +220,23 @@ export function sceneQuotaMessage(message) {
   return `堆友上游场景通道资源耗尽${scene}；这是上游通道侧限制，可稍后重试或联系 ideaLAB 平台`
 }
 
+// ── 渠道经济档（2026-12-25 上游改版实测）───────────────────────────────
+// d.design 的 Agent 渠道（网页 Cookie 会话，channelCode=DDESIGN/DDESIGN_PRO）现在由服务端选模：
+//   HTTP 200 + `event:error`
+//   {"success":false,"errorCode":"CHAT_MODEL_NOT_ALLOWED",
+//    "message":"此接口由服务端选模，请移除 model 和 modelId 参数"}
+// 站内 agent SDK 的 usesChannelEconomyChat() 对同一渠道也会 delete body.model/modelId
+// （只有 auth.type 为 bearer/apiKey 的调用方才允许客户端选模）。
+// 这是渠道策略，不是登录/额度/模型故障：插件必须剥掉 model 重发，不能当 502 上抛。
+export const CHANNEL_ECONOMY_CODES = new Set(["CHAT_MODEL_NOT_ALLOWED"])
+export const CHANNEL_ECONOMY_SIGNALS = /CHAT_MODEL_NOT_ALLOWED|服务端选模|由服务端选择经济档/i
+
+export function isChannelEconomyRejection(text, code = "") {
+  const raw = String(code ?? "").trim()
+  if (raw && CHANNEL_ECONOMY_CODES.has(raw)) return true
+  return CHANNEL_ECONOMY_SIGNALS.test(String(text ?? ""))
+}
+
 /** 上游正文里常见的 `businessCode: CE-001` / `businessCode: rate_limit_exceeded`。 */
 export function businessCodeOf(message) {
   const match = /(?:^|[\s,;])businessCode:\s*([A-Za-z0-9_-]+)/i.exec(String(message ?? ""))
@@ -241,6 +258,8 @@ export function statusOfCode(value) {
   if (!code) return 0
   if (MODEL_CODES.has(code)) return 404
   if (QUOTA_CODES.has(code)) return 429
+  // 渠道经济档不是模型名错/权限错：归请求级 400，语义是「这条渠道不接受客户端选模」。
+  if (CHANNEL_ECONOMY_CODES.has(code)) return 400
   if (REQUEST_CODES.has(code) || RETRYABLE_ACTIONS.has(code)) return 400
   if (code === "SIGN_IN_REQUIRED" || code === "NO_COOKIE" || code === "401") return 401
   if (code === "ABORTED") return 499
@@ -268,6 +287,11 @@ export function classifyUpstreamFailure({ code = "", message = "", status = 0 } 
   if (isSceneQuotaExhausted(text)) {
     return { kind: "scene_quota", status: 429, credit: false, message: sceneQuotaMessage(text) }
   }
+  // 渠道经济档：插件已剥 model 重发；若仍到这里（例如重发也失败），给请求级 400 + 中性文案，
+  // 不让宿主把它当上游故障退避，也不打 credit。
+  if (isChannelEconomyRejection(text, effectiveCode)) {
+    return { kind: "channel_economy", status: 400, credit: false, message: channelEconomyMessage() }
+  }
   if (effectiveCode === "SIGN_IN_REQUIRED" || effectiveCode === "NO_COOKIE" || byCode === 401 || explicit === 401) {
     return { kind: "auth", status: 401, credit: false, message: text }
   }
@@ -290,6 +314,11 @@ export function classifyUpstreamFailure({ code = "", message = "", status = 0 } 
     return { kind: "request", status: 400, credit: false, message: text }
   }
   return { kind: "upstream", status: 502, credit: null, message: text }
+}
+
+/** 渠道经济档的对外文案：中性、不含余额/额度词，避免宿主按错误体文案误判限流或欠费。 */
+export function channelEconomyMessage() {
+  return "堆友这条渠道由服务端选模（经济档），不接受客户端指定模型；插件已改为服务端选模重试"
 }
 
 /** HTTP 200 信封里的额度类失败，也要当成 429 处理。
