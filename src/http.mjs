@@ -202,7 +202,7 @@ export async function request(credential, path, { method, body, signal, timeoutM
 const MODEL_CODES = new Set(["CE-001", "CE-002", "CE-011", "PL-004", "MODEL_NOT_FOUND", "NO_PERMISSION", "MODEL_OFFLINE"])
 const REQUEST_CODES = new Set(["UNSUPPORTED_MEDIA", "UNSUPPORTED_PARAM", "EMPTY_MEDIA", "MISSING_SIZE", "INVALID_REQUEST", "PROMPT_TOO_LONG", "MISSING_REFERENCE"])
 const RETRYABLE_ACTIONS = new Set(["MISSING_FIRST_FRAME", "UNSUPPORTED_FIRST_FRAME", "UNSUPPORTED_LAST_FRAME", "TOO_MANY_REFERENCES"])
-const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH"])
+const QUOTA_CODES = new Set(["QUOTA_LIMIT", "INSUFFICIENT_BALANCE", "NO_BALANCE", "POINT_NOT_ENOUGH", "POINT_LIMIT", "BALANCE_NOT_ENOUGH", "POINT_INSUFFICIENT_BALANCE"])
 export const CREDIT_WORDS = /余额|欠费|充值|额度|堆豆不足|credit|balance|quota/i
 // 通道级限流（TPM/RPM/token 配额）：文案里常带 quota/额度，但账号余额没耗尽。
 // 命中这些信号时绝不打 credit=exhausted，否则健康账号会被宿主判成欠费（BUG #535 同型）。
@@ -309,6 +309,13 @@ export function classifyUpstreamFailure({ code = "", message = "", status = 0 } 
   // 单次请求预算超限（输入+输出 > 64K / output 超上限）：请求级 400，别让宿主按 5xx 冷却。
   if (isContextLimitRejection(text)) {
     return { kind: "request", status: 400, credit: false, message: contextLimitMessage() }
+  }
+  // 站点钱包余额为 0：网页 Cookie 渠道的 chat 从 2026-12-24 23:24 起按 token 扣堆豆，
+  // 余额为 0 时上游回 `event:error {"type":"error","errorCode":"POINT_INSUFFICIENT_BALANCE","content":"堆豆不足，请充值后再试"}`。
+  // 这是账号级欠费，不是通道故障：归 402 + credit —— 不按 5xx 冷却 10 分钟，也不按 429 锁 30 分钟，
+  // 充值或次日签到领到堆豆后立刻可用。文案由 chatErrorResponse 补「（余额不足，请充值或明天再试）」。
+  if (effectiveCode === "POINT_INSUFFICIENT_BALANCE") {
+    return { kind: "quota", status: 402, credit: true, message: "堆豆不足" }
   }
   if (effectiveCode === "SIGN_IN_REQUIRED" || effectiveCode === "NO_COOKIE" || byCode === 401 || explicit === 401) {
     return { kind: "auth", status: 401, credit: false, message: text }

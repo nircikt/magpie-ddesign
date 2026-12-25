@@ -1,5 +1,31 @@
 # 更新记录
 
+## 1.2.9 — 2026-12-26
+
+**修复「堆豆余额为 0 时全模型报 502 · 堆友返回了空回复」，把欠费正确报成 402 余额不足。**
+
+- **现象（2026-12-26 00:2x 活体）**：`magpie provider test ddesign` 与网关 `ddesign/qwen4-max` 全部
+  `✗ 502 · 堆友返回了空回复（模型没有输出内容），可以重试一次`；`magpie quota refresh ddesign` 与
+  `/api/point/*` 全部正常（个人版、堆豆 0、任务 4/6），看起来像「模型不回话」。
+- **真因（绕过插件直打上游确认）**：网页 Cookie 渠道的 chat 从 2026-12-24 23:24 起按 token 扣堆豆；
+  余额为 0 时上游回的是站点自己的 SSE 错误帧：
+  ```
+  event: error
+  data: {"type":"error","errorCode":"POINT_INSUFFICIENT_BALANCE","content":"堆豆不足，请充值后再试"}
+  ```
+  这帧既没有 `error` 对象也没有 `success` 字段（正文在 `content`），1.2.8 的 `upstreamErrorFromText`
+  只认 `error` / `success:false` / 可判码 → 判定「不是错误信封」→ 落到「没有 choices → 空回复」分支 → 502。
+- **修（信封）**：`envelopeError` 增认 `{type:"error", errorCode, content}`（`errorFrame`）并从 `content`
+  取正文；`embeddedErrorOf` 同步（上游把同类错误塞进 assistant 正文时也能认）。
+- **修（语义）**：`QUOTA_CODES` 增加 `POINT_INSUFFICIENT_BALANCE`；`classifyUpstreamFailure` 对该码直给
+  **402 + credit:exhausted**（不是 429：429 会被宿主按额度锁 30 分钟，充值或签到后仍要等；402 无 retry-after，
+  补上堆豆立刻可用）。文案「堆豆不足」由 `chatErrorResponse` 补成「堆豆不足（余额不足，请充值或明天再试）」。
+- **回归**：新增 `tests/point-balance.test.mjs` 8 例（分类 / 信封 / 无可判码 error 帧 / 非额度帧不误标 /
+  经济档选模帧仍 400 / 正常内容帧不误伤 / loader 流式与非流式都回 402）；全量 **257/257**、`scripts/check.mjs` **71/0**。
+  变异验证：回退 `errorFrame` → 2 红；关掉 402 映射 → 4 红；恢复全绿。
+- **注**：修完不代表能出字——余额 0 时上游照样拒，只是宿主会显示「402 余额不足」而不是「502 空回复」。
+  补齐堆豆的方式：每日签到 80（当天 00:0x 过期，必须当天用）、任务奖励、或充值。
+
 ## 1.2.8 — 2026-12-25
 
 **修复「插件测试成功、路由里一直 502 · 10 分钟后恢复」——经济档渠道的单次请求只有约 64K token 预算。**

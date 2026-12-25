@@ -118,13 +118,15 @@ function embeddedErrorOf(value) {
     try { node = JSON.parse(text) } catch { return null }
   }
   if (!node || typeof node !== "object" || Array.isArray(node)) return null
-  // 形态一 { error: {…} }；形态二 { success:false, code, message }
+  // 形态一 { error: {…} }；形态二 { success:false, code, message }；形态三 { type:"error", errorCode, content }
   const inner = (node.error && typeof node.error === "object" && !Array.isArray(node.error))
     ? node.error
-    : node.success === false ? node : null
+    : node.success === false ? node
+      : (String(node.type ?? "").trim().toLowerCase() === "error" || node.errorCode != null) ? node
+        : null
   if (!inner) return null
-  const message = inner.message ?? inner.msg ?? inner.detailMessage ?? inner.error_message ?? node.message ?? node.msg
-  const code = inner.code ?? node.code
+  const message = inner.message ?? inner.msg ?? inner.detailMessage ?? inner.error_message ?? inner.content ?? node.message ?? node.msg ?? node.content
+  const code = inner.code ?? node.code ?? node.errorCode
   const type = inner.type ?? node.type
   if (!message && !code && !type) return null
   return { message: String(message ?? ""), code: String(code ?? ""), type: String(type ?? "") }
@@ -174,9 +176,15 @@ export function upstreamErrorFromText(text) {
     const rawCode = json.errorCode ?? json.code ?? json.status ?? 0
     const byCode = statusOfCode(rawCode)
     const numeric = Number(rawCode)
-    const rawMessage = json.message ?? json.msg ?? json.error?.message ?? (typeof json.error === "string" ? json.error : null)
+    // 站点自己的 SSE 错误帧是 `{type:"error", errorCode, content}`：既没有 error 对象、也没有
+    // success 字段，正文放在 content。只认 error/success 会把「堆豆不足」这类真错误漏成空回复
+    // （1.2.8 实测：余额 0 时 provider test 与路由全报「502 空回复」，把欠费说成模型没输出）。
+    const errorFrame = String(json.type ?? "").trim().toLowerCase() === "error"
+    const rawMessage = json.message ?? json.msg ?? json.error?.message
+      ?? (typeof json.error === "string" ? json.error : null)
+      ?? (typeof json.content === "string" ? json.content : null)
     const message = rawMessage ?? "堆友返回了错误"
-    const bad = Boolean(json.error) || json.success === false || byCode >= 400 || (numeric >= 400 && numeric < 600)
+    const bad = Boolean(json.error) || json.success === false || errorFrame || byCode >= 400 || (numeric >= 400 && numeric < 600)
     if (!bad) return null
     const classified = classifyUpstreamFailure({
       code: rawCode,
