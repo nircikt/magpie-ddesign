@@ -155,10 +155,16 @@ export async function refreshSession({
   let user = cookies ? await verifyOnce(cookies) : null
   // profile 里没有还活着的会话（首次安装、profile 被删、会话先过期）：把宿主凭据灌回去再读一次。
   // 这一步让老用户不用重新扫码 —— 只是把手上那把还有效的 Cookie 迁移进持久 profile。
+  //
+  // 但灌之前必须先验证「这把凭据本身还是好的」：凭据正是被站点拒绝的那把时（401 的常见情形），
+  // 灌进去只会把 profile 里原本还能用的会话覆盖掉 —— 越修越坏（1.3.2 实机踩到过）。
   if (!user && credentialCookie && typeof seed === "function") {
-    try { await seed(credentialCookie, { environment, signal, timeoutMs }) } catch {}
-    cookies = await readOnce()
-    if (cookies) user = await verifyOnce(cookies)
+    const credentialStillValid = await verifyOnce({ cookie: credentialCookie, csrf: "" }) !== null
+    if (credentialStillValid) {
+      try { await seed(credentialCookie, { environment, signal, timeoutMs }) } catch {}
+      cookies = await readOnce()
+      if (cookies) user = await verifyOnce(cookies)
+    }
   }
   if (!user || !cookies) return null
   const username = String(user.username ?? user.nickName ?? "")

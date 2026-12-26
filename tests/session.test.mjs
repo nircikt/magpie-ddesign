@@ -269,19 +269,21 @@ test("profile 里没有有效会话时，把宿主凭据灌回去再读一次（
   assert.equal(launchCount, 2)
 })
 
-test("灌回 profile 失败就返回 null，不无限重试", async (t) => {
+test("凭据本身已失效时不往 profile 灌输（否则会覆盖还能用的会话）", async (t) => {
   const { environment } = withHome(t)
   let launchCount = 0
   let seedCount = 0
+  const deadFetch = async () => jsonResponse({ success: false, code: "401" }, 401)
   const session = await refreshSession({
     credentialCookie: "sid=host",
     launch: async () => { launchCount += 1; return null },
     seed: async () => { seedCount += 1; return 0 },
+    fetchImpl: deadFetch,
     environment,
   })
   assert.equal(session, null)
-  assert.equal(seedCount, 1)
-  assert.equal(launchCount, 2)
+  assert.equal(seedCount, 0)
+  assert.equal(launchCount, 1)
 })
 
 test("没有宿主凭据时不往 profile 里灌东西", async (t) => {
@@ -290,4 +292,19 @@ test("没有宿主凭据时不往 profile 里灌东西", async (t) => {
   const session = await refreshSession({ launch: async () => null, seed: async () => { seedCount += 1; return 1 }, environment })
   assert.equal(session, null)
   assert.equal(seedCount, 0)
+})
+
+test("凭据有效但 profile 灌不进去：仍返回 null，不假装成功", async (t) => {
+  const { environment } = withHome(t)
+  let launchCount = 0
+  const okFetch = async () => jsonResponse({ success: true, data: { userId: "U1" } })
+  const session = await refreshSession({
+    credentialCookie: "sid=host",
+    launch: async () => { launchCount += 1; return null },
+    seed: async () => 0,
+    fetchImpl: okFetch,
+    environment,
+  })
+  assert.equal(session, null)
+  assert.equal(launchCount, 2)
 })
