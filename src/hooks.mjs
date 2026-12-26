@@ -19,8 +19,7 @@
 
 import { AGENT_BASE, PROVIDER, PROVIDER_NAME, PROVIDER_WEBSITE, ECONOMY_INPUT_TOKENS, ECONOMY_OUTPUT_TOKENS } from "./context.mjs"
 import { MEDIA_MODELS, TEXT_MODELS } from "./models.mjs"
-import { readCredential } from "./credential.mjs"
-import { withFetcher } from "./fetch-impl.mjs"
+import { runtimeCredential } from "./session.mjs"
 import { liveTextCatalog, enrichTextModels, discoverTextModels, mediaEnrichment } from "./catalog.mjs"
 
 const SDK = "@ai-sdk/openai-compatible"
@@ -143,7 +142,7 @@ async function refreshCatalog(fetcher, ctx) {
   const fallback = { text: textModels(), media: MEDIA_MODELS }
   try {
     const auth = typeof ctx?.auth === "function" ? await ctx.auth() : ctx?.auth
-    const credential = withFetcher(readCredential(auth ?? {}), fetcher)
+    const credential = runtimeCredential(auth ?? {}, fetcher)
     if (!credential.cookie) return fallback
     const [live, mediaMap, discovered] = await Promise.all([
       liveTextCatalog(credential).catch(() => null),

@@ -118,6 +118,9 @@ export async function request(credential, path, { method, body, signal, timeoutM
   const verb = method ?? (body === undefined ? "GET" : "POST")
   // 只有幂等的读接口才值得重发：POST 重试会重复建单/重复扣豆。
   const canRetryVerb = verb === "GET" || verb === "HEAD"
+  // 会话可能在请求前就旧了：遇到 401 时用它换一份新会话再重试一次（401 说明这次没被执行，POST 也安全）。
+  let active = credential
+  let healed = false
   let attempt = 0
   for (;;) {
     attempt += 1
@@ -126,9 +129,9 @@ export async function request(credential, path, { method, body, signal, timeoutM
     const onAbort = () => controller.abort(new DesignError("请求已取消", { code: "ABORTED" }))
     signal?.addEventListener("abort", onAbort, { once: true })
     try {
-      const response = await fetcherOf(credential)(`${origin}${path}`, {
+      const response = await fetcherOf(active)(`${origin}${path}`, {
         method: verb,
-        headers: headersOf(credential, { json: body !== undefined }),
+        headers: headersOf(active, { json: body !== undefined }),
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       })
@@ -146,8 +149,8 @@ export async function request(credential, path, { method, body, signal, timeoutM
           status: response.status,
           code: payload?.code ?? null,
           message: String(payload?.message ?? "").slice(0, 80),
-          cookieLen: String(credential?.cookie ?? "").length,
-          hasCsrf: Boolean(credential?.csrf),
+          cookieLen: String(active?.cookie ?? "").length,
+          hasCsrf: Boolean(active?.csrf),
           bodyKeys: body && typeof body === "object" ? Object.keys(body) : [],
         })
       }
@@ -174,6 +177,15 @@ export async function request(credential, path, { method, body, signal, timeoutM
       // 用户已取消：无论上游/注入 fetch 把 abort 包成什么错误，都按 ABORTED(499) 报，
       // 不能包成 NETWORK(503/retryable) 让宿主重试一个已取消的请求（audit-109 P2-1/P2-2）
       if (signal?.aborted) throw new DesignError("请求已取消", { code: "ABORTED" })
+      // 401 自愈：凭据上挂了 healer（见 session.mjs）且还换得动，就换一份会话重试这一次。
+      if (!healed && !isAbortError(error) && isSignInError(error) && typeof active?.healer === "function") {
+        healed = true
+        const next = await active.healer(active, { signal }).catch(() => null)
+        if (next?.cookie && next.cookie !== active.cookie) {
+          active = next
+          continue
+        }
+      }
       const retryable = error instanceof DesignError ? error.retryable : true
       if (canRetryVerb && attempt <= retries && retryable) {
         // 尊重上游 Retry-After；但超过 5s 就不在插件里干等（会卡住卡片/登录），把退避交回宿主。

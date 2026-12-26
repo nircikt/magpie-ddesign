@@ -7,7 +7,7 @@
 // - 找不到浏览器时，插件还提供「粘贴 Cookie」方式，登录不会因为环境卡死。
 
 import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { get as httpGet } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -17,6 +17,20 @@ const PROFILE_PREFIX = "magpie-ddesign-"
 const START_TIMEOUT_MS = 30_000
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000
 const MAX_LOGIN_TIMEOUT_MS = 15 * 60_000
+
+/**
+ * 持久 profile：登录态放这里，插件才能在没有用户参与时再从同一个源头读一次会话。
+ * DDESIGN_PROFILE 可改位置；DDESIGN_KEEP_PROFILE=0 回到「临时 profile、登录完即删」的旧行为。
+ */
+export function profileDirOf(environment = process.env) {
+  if (environment?.DDESIGN_PROFILE) return environment.DDESIGN_PROFILE
+  const home = environment?.USERPROFILE || environment?.HOME || tmpdir()
+  return join(home, ".config", "magpie", "ddesign-profile")
+}
+
+export function keepProfile(environment = process.env) {
+  return environment?.DDESIGN_KEEP_PROFILE !== "0"
+}
 
 export function loginTimeoutMs(environment = process.env) {
   const raw = Number(environment?.DDESIGN_LOGIN_TIMEOUT_MS)
@@ -80,7 +94,7 @@ function loopbackJson(port, path, signal, timeoutMs = 5_000) {
   })
 }
 
-async function readCookies(port, signal) {
+export async function readCookies(port, signal) {
   // /json 也要超时 + 可取消：调试端口接受连接但不响应时，裸 fetch 会让登录循环永久停摆，
   // 用户取消无效、finally 不执行、浏览器窗口与临时 profile 泄漏（audit-109 P2-4）
   const targets = await loopbackJson(port, "/json", signal)
@@ -151,7 +165,11 @@ export async function browserLogin({
       error: "没有找到 Chrome / Edge / Chromium。装一个，或用「粘贴 Cookie」登录（DDESIGN_BROWSER 可指定浏览器路径）。",
     }
   }
-  const profile = mkdtempSync(join(tmpdir(), PROFILE_PREFIX))
+  const persistent = keepProfile(environment)
+  const profile = persistent ? profileDirOf(environment) : mkdtempSync(join(tmpdir(), PROFILE_PREFIX))
+  if (persistent) {
+    try { mkdirSync(profile, { recursive: true }) } catch {}
+  }
   let closed = false
   const child = spawn(executable, [
     "--remote-debugging-port=0",
@@ -186,6 +204,8 @@ export async function browserLogin({
         try { child.kill() } catch {}
       }
       await sleep(300)
+      // 持久 profile 要留着给「免扫码续期」用；只有临时模式才删。
+      if (persistent) return
       // Windows 上 taskkill 是异步的，Chrome 可能还锁着 profile 文件：多试几轮再放弃。
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
@@ -258,5 +278,77 @@ export async function browserLogin({
     signal?.removeEventListener("abort", onAbort)
     closed = true
     await close()
+  }
+}
+
+/**
+ * 用持久 profile 静默读一次当前会话：无头启动，不弹窗、不需要用户扫码。
+ * 返回 {cookie, csrf}；没 profile / 浏览器起不来 / 读不到 Cookie 一律 null（调用方退回「需要重新登录」）。
+ */
+export async function profileSession({ environment = process.env, platformName = process.platform, timeoutMs = 25_000, signal } = {}) {
+  const executable = browserCandidates(environment, platformName)[0]
+  if (!executable) return null
+  const profile = profileDirOf(environment)
+  if (!existsSync(profile)) return null
+  if (signal?.aborted) return null
+
+  const portFile = join(profile, "DevToolsActivePort")
+  // 旧端口文件留着会被误读成这次启动的端口
+  try { rmSync(portFile, { force: true }) } catch {}
+
+  const child = spawn(executable, [
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "--headless=new",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-gpu",
+    "--no-proxy-server",
+    "--lang=zh-CN",
+    LOGIN_URL,
+  ], { stdio: "ignore", windowsHide: true })
+
+  let spawnError = null
+  child.on("error", (error) => { spawnError = error })
+
+  const kill = () => {
+    if (platformName === "win32" && child.pid && child.exitCode === null) {
+      try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }) } catch {}
+    }
+    if (child.exitCode === null) { try { child.kill() } catch {} }
+  }
+
+  try {
+    const budget = Math.max(5_000, Math.min(40_000, timeoutMs))
+    const deadline = Date.now() + budget
+    let port = 0
+    while (Date.now() < deadline) {
+      if (signal?.aborted || spawnError) return null
+      // 同一个 profile 已有浏览器在跑时 Chrome 会直接退出（SingletonLock）
+      if (child.exitCode !== null) return null
+      if (existsSync(portFile)) {
+        const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
+        if (Number.isFinite(value) && value > 0) { port = value; break }
+      }
+      await sleep(200)
+    }
+    if (!port) return null
+
+    // 冷启动时首个文档要几秒才把会话建起来：在预算内重试，而不是读一次就放弃
+    const readDeadline = Date.now() + budget
+    while (Date.now() < readDeadline) {
+      if (signal?.aborted) return null
+      try {
+        const cookies = await readCookies(port, signal)
+        if (cookies?.cookie) return cookies
+      } catch {}
+      await sleep(700)
+    }
+    return null
+  } finally {
+    kill()
   }
 }

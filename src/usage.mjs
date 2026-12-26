@@ -3,11 +3,10 @@
 
 import { createHash } from "node:crypto"
 import { ACTIVITY_URL } from "./context.mjs"
-import { readCredential } from "./credential.mjs"
 import { isSignInError } from "./http.mjs"
 import { claimAll, claimDaily, invalidateReadCaches, readBalance, readExpiring, readRecent, readRecords, readTasks, readUser } from "./points.mjs"
 import { cookieKeyOf, cacheSet } from "./media.mjs"
-import { withFetcher } from "./fetch-impl.mjs"
+import { runtimeCredential } from "./session.mjs"
 
 function planOf(teamId, user) {
   const team = String(teamId || user?.teamId || "")
@@ -103,7 +102,7 @@ function claimDailyOnce(credential) {
 
 export function usageHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = withFetcher(readCredential(await getAuth()), fetcher)
+    const credential = runtimeCredential(await getAuth(), fetcher)
     if (!credential.cookie) return { error: "未登录堆友" }
     const cacheKey = usageCacheKey(credential)
     const hit = usageCache.get(cacheKey)
@@ -186,7 +185,7 @@ export function usageHook(fetcher = null) {
 
 export function actionHook(fetcher = null) {
   return async (getAuth, _provider, { id, signal } = {}) => {
-    const credential = withFetcher(readCredential(await getAuth()), fetcher)
+    const credential = runtimeCredential(await getAuth(), fetcher)
     if (!credential.cookie) return { message: "未登录堆友，请先登录" }
     if (id === "activity") return { message: "活动页已打开", url: ACTIVITY_URL }
     if (id === "checkin") {
@@ -262,7 +261,7 @@ export function actionHook(fetcher = null) {
 
 export function checkinHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = withFetcher(readCredential(await getAuth()), fetcher)
+    const credential = runtimeCredential(await getAuth(), fetcher)
     if (!credential.cookie) return { outcome: "failed", message: "堆友未登录" }
     try {
       const daily = await claimDailyOnce(credential)

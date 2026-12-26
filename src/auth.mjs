@@ -10,13 +10,14 @@
 
 import { createHash } from "node:crypto"
 import { AGENT_BASE, WEB_BASE, ECONOMY_OUTPUT_TOKENS } from "./context.mjs"
-import { accountIdOf, csrfOf, readCredential } from "./credential.mjs"
+import { accountIdOf, csrfOf } from "./credential.mjs"
 import { DesignError, errorResponse, isSignInError, isQuotaCode, statusOfCode, RATE_LIMIT_SIGNALS, classifyUpstreamFailure, chatErrorResponse, isAbortError, isChannelEconomyRejection, channelEconomyMessage, isContextLimitRejection } from "./http.mjs"
 import { browserLogin } from "./browser-login.mjs"
 import { readBalance, readUser } from "./points.mjs"
 import { apiIdOf } from "./models.mjs"
 import { aggregateChat, filterSseStream, readChatPayload } from "./sse.mjs"
 import { fetcherOf, withFetcher } from "./fetch-impl.mjs"
+import { refreshSession, runtimeCredential } from "./session.mjs"
 import { handleImage, handleVideo, modelKnown, modelNotFound } from "./media-handlers.mjs"
 
 export async function verifyCookie(cookies, { signal } = {}, fetcher = null) {
@@ -374,7 +375,7 @@ function sseFromPayload(chunks, model) {
 
 export function loaderHook(fetcher = null) {
   return async (getAuth) => {
-    const credential = withFetcher(readCredential(await getAuth()), fetcher)
+      const credential = runtimeCredential(await getAuth(), fetcher)
     if (!credential.cookie) {
       // 未登录不能返回空 loader：宿主要拿到显式 401 才会提示重新登录（V3 / audit-24 D6）。
       return {

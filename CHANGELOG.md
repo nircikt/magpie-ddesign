@@ -1,5 +1,30 @@
 # 更新记录
 
+## 1.3.0 — 2026-12-26
+
+**登录态自愈：持久浏览器 profile + 本地会话缓存 + 401 静默换会话重试一次。**
+
+- **现象**：1.2.9 之后仍然「用一阵就 401 登录已失效」，重新登录一次只撑约 5 小时。
+- **先排除错方向（实测 4 个接口）**：站点 API 根本不下发 Cookie —— `/api/user/getUser`、
+  `/api/point/getPoint`、`/api/point/queryPointTaskNew`、`/api/user/getUserHomePage` 的响应
+  `set-cookie` 都是 **0 条**。所以「认领 Set-Cookie 回写凭据」这条路不存在。
+- **真因**：`browser-login` 每次用 `mkdtempSync` 的临时 profile、登录成功即删除。宿主凭据里那份
+  Cookie 一旦成孤儿就再没有源头可续；而站点会话本身很稳（持久 profile 里 sid 到期约一个月、
+  tfstk 半年，6 小时 26 次读取值不变）。
+- **修**：
+  - `src/browser-login.mjs`：profile 持久化到 `~/.config/magpie/ddesign-profile`，登录成功后保留；
+    `DDESIGN_PROFILE` 改位置，`DDESIGN_KEEP_PROFILE=0` 回到「临时 profile、用完即删」。新增
+    `profileSession()`：用同一 profile 无头读一次当前会话，不弹窗、不需要扫码。
+  - `src/session.mjs`（新）：校验通过的会话落 `~/.config/magpie/ddesign-session.json`（带 userId、
+    12h 信任期、原子写）；`runtimeCredential()` 让请求优先用缓存里更新的那份 Cookie（换号不串号）；
+    `healRuntime()` 刷新单飞 + 冷却（默认 60s，`DDESIGN_HEAL_COOLDOWN_MS` 可调，`DDESIGN_HEAL=0` 关闭）。
+  - `src/http.mjs`：`request()` 遇 401 换会话重试**一次**（401 说明请求未被执行，POST 也安全）；
+    换不动则保留原来的 401 语义，不把登录失效伪装成网络故障。
+  - `src/auth.mjs` / `src/usage.mjs` / `src/hooks.mjs`：凭据构造统一走 `runtimeCredential()`。
+- **回归**：新增 `tests/session.test.mjs`（缓存优先/过期回退/换号不串号/401 重试一次/healer 抛错
+  不污染原错误/冷却/单飞/profile 缺失不拉浏览器/匿名不算成功/开关生效）；全量 **272/272**，
+  `scripts/check.mjs` **71/0**。
+
 ## 1.2.9 — 2026-12-26
 
 **修复「堆豆余额为 0 时全模型报 502 · 堆友返回了空回复」，把欠费正确报成 402 余额不足。**
