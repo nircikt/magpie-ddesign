@@ -456,6 +456,8 @@ export function loaderHook(fetcher = null) {
           const modelHint = () => (includeModel ? requestedModel || parsedBody?.model : servedModel || requestedModel || parsedBody?.model)
           // 只在「这一轮仍带 model」时允许一次经济档重发，避免无限循环。
           let economyRetryAllowed = includeModel
+          // chat 走的是原始 fetch（不进 http.request），所以 401 的自愈要在这里也挂一次
+          let chatHealed = false
           const markEconomy = (raw) => {
             if (!economyRetryAllowed) return false
             economyRetryAllowed = false
@@ -482,6 +484,19 @@ export function loaderHook(fetcher = null) {
             })
             if (response.status === 401) {
               await response.body?.cancel?.().catch(() => {})
+              // 会话可能只是旧了：用 healer 换一份新会话再发一次，换不动才按登录失效报
+              if (!chatHealed && typeof credential.healer === "function") {
+                chatHealed = true
+                const next = await credential.healer(credential, { signal: init?.signal }).catch(() => null)
+                if (next?.cookie && next.cookie !== credential.cookie) {
+                  headers.set("cookie", String(next.cookie))
+                  if (next.csrf) {
+                    headers.set("x-csrf-token", String(next.csrf))
+                    headers.set("x-xsrf-token", String(next.csrf))
+                  }
+                  continue
+                }
+              }
               return chatErrorResponse(401, "堆友登录已失效，请在 magpie 里重新登录。")
             }
             if (!response.ok) {

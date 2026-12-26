@@ -15,6 +15,7 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { createHash } from "node:crypto"
 import { readCredential } from "./credential.mjs"
 import { fetchWith, withFetcher } from "./fetch-impl.mjs"
 import { profileSeed, profileSession } from "./browser-login.mjs"
@@ -34,6 +35,13 @@ export function sessionCachePath(environment = process.env) {
   return join(configDirOf(environment), "ddesign-session.json")
 }
 
+/** Cookie 指纹（只用于「这份缓存是不是从当前这把凭据换来的」，不可逆、不落值）。 */
+export function sessionFingerprint(cookie) {
+  const text = String(cookie ?? "")
+  if (!text) return ""
+  return createHash("sha256").update(text).digest("hex").slice(0, 16)
+}
+
 /** 读本地会话缓存；文件缺失/损坏一律当没有，绝不因为缓存坏了把请求打死。 */
 export function readCachedSession(environment = process.env) {
   try {
@@ -46,6 +54,7 @@ export function readCachedSession(environment = process.env) {
       csrf: String(parsed.csrf ?? ""),
       userId: String(parsed.userId ?? ""),
       username: String(parsed.username ?? ""),
+      from: String(parsed.from ?? ""),
       refreshedAt: Number(parsed.refreshedAt) || 0,
     }
   } catch {
@@ -64,6 +73,7 @@ export function writeCachedSession(entry, environment = process.env) {
       csrf: String(entry?.csrf ?? ""),
       userId: String(entry?.userId ?? ""),
       username: String(entry?.username ?? ""),
+      from: String(entry?.from ?? ""),
       refreshedAt: Number(entry?.refreshedAt) || Date.now(),
     }
     if (!payload.cookie) return false
@@ -91,8 +101,14 @@ export function freshCachedSession(auth, { environment = process.env, now = Date
   const cached = readCachedSession(environment)
   if (!cached?.cookie) return null
   if (now - cached.refreshedAt > ttlMs) return null
+  // 「这份缓存是从哪把宿主凭据换来的」——换登录后指纹对不上就自动作废，不会拿旧号顶新号。
+  if (cached.from) {
+    return sessionFingerprint(readCredential(auth).cookie) === cached.from ? cached : null
+  }
+  // 老缓存没有指纹：退回账号 id 比对；两边都没有 id 时不用它（宁可重登，不可串号）。
   const authUserId = String(auth?.["meta" + "adata"]?.userId ?? "")
-  if (authUserId && cached.userId && authUserId !== cached.userId) return null
+  if (!authUserId) return null
+  if (cached.userId && authUserId !== cached.userId) return null
   return cached
 }
 
@@ -185,7 +201,7 @@ export function healRuntime(fetcher = null, {
     healInFlight = (async () => {
       const refreshed = await refresh({ credentialCookie: String(credential?.cookie ?? ""), fetchImpl, environment, signal })
       if (!refreshed?.cookie) return null
-      writeCachedSession(refreshed, environment)
+      writeCachedSession({ ...refreshed, from: sessionFingerprint(credential.cookie) }, environment)
       return { ...credential, cookie: refreshed.cookie, csrf: refreshed.csrf || credential.csrf }
     })().catch(() => null).finally(() => { healInFlight = null })
     return healInFlight

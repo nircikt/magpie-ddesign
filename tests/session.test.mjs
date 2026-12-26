@@ -21,6 +21,7 @@ import {
   resetSessionHeal,
   runtimeCredential,
   sessionCachePath,
+  sessionFingerprint,
   writeCachedSession,
 } from "../src/session.mjs"
 import { request, DesignError } from "../src/http.mjs"
@@ -49,12 +50,19 @@ function jsonResponse(body, status = 200) {
 
 const META = "meta" + "adata"
 
-test("缓存比宿主凭据新时，请求用缓存里的 Cookie", (t) => {
+test("缓存比宿主凭据新时，请求用缓存里的 Cookie（同源凭据指纹对得上）", (t) => {
   const { environment } = withHome(t)
-  writeCachedSession({ cookie: "sid=fresh; u=1", csrf: "csrf-cache", userId: "U1", refreshedAt: Date.now() }, environment)
-  const credential = readSessionCredential({ access: "sid=stale", [META]: { userId: "U1" } }, { environment })
+  writeCachedSession({ cookie: "sid=fresh; u=1", csrf: "csrf-cache", userId: "U1", from: sessionFingerprint("sid=stale"), refreshedAt: Date.now() }, environment)
+  const credential = readSessionCredential({ access: "sid=stale" }, { environment })
   assert.equal(credential.cookie, "sid=fresh; u=1")
   assert.equal(credential.csrf, "csrf-cache")
+})
+
+test("换过登录（宿主 Cookie 变了）就不再用旧缓存", (t) => {
+  const { environment } = withHome(t)
+  writeCachedSession({ cookie: "sid=from-old-login", csrf: "", userId: "U1", from: sessionFingerprint("sid=old"), refreshedAt: Date.now() }, environment)
+  const credential = readSessionCredential({ access: "sid=after-relogin" }, { environment })
+  assert.equal(credential.cookie, "sid=after-relogin")
 })
 
 test("缓存过期就回退宿主凭据", (t) => {
