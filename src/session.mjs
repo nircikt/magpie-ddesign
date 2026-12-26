@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path"
 import { readCredential } from "./credential.mjs"
 import { fetchWith, withFetcher } from "./fetch-impl.mjs"
-import { profileSession } from "./browser-login.mjs"
+import { profileSeed, profileSession } from "./browser-login.mjs"
 import { readUser } from "./points.mjs"
 
 /** 缓存信任时长：Cookie 本身能活一个月，这里只是别让一份很旧的副本长期顶替宿主凭据。 */
@@ -109,27 +109,42 @@ export function readSessionCredential(auth, options = {}) {
  * 任何一步不成立都返回 null —— 调用方据此退回「需要重新登录」，而不是抛错。
  */
 export async function refreshSession({
+  credentialCookie = "",
   fetchImpl = fetchWith,
   environment = process.env,
   signal,
   timeoutMs = 30_000,
   launch = profileSession,
+  seed = profileSeed,
   now = Date.now,
 } = {}) {
-  let cookies = null
-  try {
-    cookies = await launch({ environment, signal, timeoutMs })
-  } catch {
-    return null
+  const readOnce = async () => {
+    try {
+      const cookies = await launch({ environment, signal, timeoutMs })
+      return cookies?.cookie ? cookies : null
+    } catch {
+      return null
+    }
   }
-  if (!cookies?.cookie) return null
-  let user = null
-  try {
-    user = await readUser(withFetcher({ cookie: cookies.cookie, csrf: cookies.csrf }, fetchImpl), { signal, timeoutMs: 10_000, retries: 0 })
-  } catch {
-    return null
+  const verifyOnce = async (cookies) => {
+    try {
+      const user = await readUser(withFetcher({ cookie: cookies.cookie, csrf: cookies.csrf }, fetchImpl), { signal, timeoutMs: 10_000, retries: 0 })
+      return user?.userId ? user : null
+    } catch {
+      return null
+    }
   }
-  if (!user?.userId) return null
+
+  let cookies = await readOnce()
+  let user = cookies ? await verifyOnce(cookies) : null
+  // profile 里没有还活着的会话（首次安装、profile 被删、会话先过期）：把宿主凭据灌回去再读一次。
+  // 这一步让老用户不用重新扫码 —— 只是把手上那把还有效的 Cookie 迁移进持久 profile。
+  if (!user && credentialCookie && typeof seed === "function") {
+    try { await seed(credentialCookie, { environment, signal, timeoutMs }) } catch {}
+    cookies = await readOnce()
+    if (cookies) user = await verifyOnce(cookies)
+  }
+  if (!user || !cookies) return null
   const username = String(user.username ?? user.nickName ?? "")
   return {
     cookie: cookies.cookie,
@@ -168,7 +183,7 @@ export function healRuntime(fetcher = null, {
     if (now() - healAttemptAt < cooldownMs) return null
     healAttemptAt = now()
     healInFlight = (async () => {
-      const refreshed = await refresh({ fetchImpl, environment, signal })
+      const refreshed = await refresh({ credentialCookie: String(credential?.cookie ?? ""), fetchImpl, environment, signal })
       if (!refreshed?.cookie) return null
       writeCachedSession(refreshed, environment)
       return { ...credential, cookie: refreshed.cookie, csrf: refreshed.csrf || credential.csrf }

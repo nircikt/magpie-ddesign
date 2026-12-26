@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.3.1 — 2026-12-26
+
+**修 1.3.0 的自愈在 Windows 上根本起不来浏览器，并补上「凭据灌回 profile」的免扫码迁移。**
+
+- **起不来**：Chrome 启动器会先退出、真正的浏览器进程继续跑。1.3.0 把「子进程退出」当失败，
+  `profileSession()` 204ms 就返回 null（实测）。改成「退出了且 3 秒内没写出 `DevToolsActivePort`」才判失败。
+- **锁死**：只 `taskkill` 我们 spawn 的 pid 不够 —— Chrome 会派生 crashpad / gpu / network / renderer，
+  它们继续握着 profile 锁，下一次启动就起不来（实测把 profile 分裂成两份）。现在先 CDP `Browser.close`
+  优雅关，再按 profile 路径清残留；收尾后残留进程 0。
+- **迁移**：新增 `profileSeed()`。profile 里没有活着的会话时（首次安装 / profile 被删 / 会话先过期），
+  把宿主凭据里的 Cookie 逐条 `Network.setCookie` 灌回 profile 再读一次 —— 老用户不用重新扫码。
+  `refreshSession()` 串上这一步，灌不回去才退回「需要重新登录」。
+- **实测**：灌入 8 条 → `profileSession()` 读回 958 字符会话 → 站点 `/api/user/getUser` 200
+  `WFuLAn52LD`。全量 **275/275**，`scripts/check.mjs` 71/0。
+
 ## 1.3.0 — 2026-12-26
 
 **登录态自愈：持久浏览器 profile + 本地会话缓存 + 401 静默换会话重试一次。**

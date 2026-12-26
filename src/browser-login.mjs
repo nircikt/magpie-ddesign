@@ -282,14 +282,67 @@ export async function browserLogin({
 }
 
 /**
- * 用持久 profile 静默读一次当前会话：无头启动，不弹窗、不需要用户扫码。
- * 返回 {cookie, csrf}；没 profile / 浏览器起不来 / 读不到 Cookie 一律 null（调用方退回「需要重新登录」）。
+ * 打开一个 CDP 会话。所有插件共用宿主进程：畸形帧一律吞掉，绝不让 JSON.parse 把 magpie 拖崩。
  */
-export async function profileSession({ environment = process.env, platformName = process.platform, timeoutMs = 25_000, signal } = {}) {
+async function openCdp(port, { signal, timeoutMs = 10_000 } = {}) {
+  const targets = await loopbackJson(port, "/json", signal, timeoutMs)
+  const page = targets.find((target) => target.type === "page") ?? targets[0]
+  if (!page?.webSocketDebuggerUrl) throw new Error("CDP 没有可用 target")
+  const socket = new WebSocket(page.webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => {
+    const fail = (error) => { clearTimeout(timer); try { socket.close() } catch {} reject(error) }
+    const timer = setTimeout(() => fail(new Error("CDP WebSocket 连接超时")), timeoutMs)
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve() }, { once: true })
+    socket.addEventListener("error", () => fail(new Error("CDP WebSocket 连接失败")), { once: true })
+  })
+  let seq = 0
+  const waiting = new Map()
+  socket.addEventListener("message", (event) => {
+    let message = null
+    try { message = JSON.parse(String(event.data)) } catch { return }
+    const waiter = waiting.get(message.id)
+    if (!waiter) return
+    waiting.delete(message.id)
+    if (message.error) waiter.reject(new Error(String(message.error.message ?? "CDP 错误")))
+    else waiter.resolve(message.result ?? {})
+  })
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++seq
+    const timer = setTimeout(() => { waiting.delete(id); reject(new Error(`CDP ${method} 超时`)) }, timeoutMs)
+    waiting.set(id, {
+      resolve: (value) => { clearTimeout(timer); resolve(value) },
+      reject: (error) => { clearTimeout(timer); reject(error) },
+    })
+    socket.send(JSON.stringify({ id, method, params }))
+  })
+  return { send, close: () => { try { socket.close() } catch {} } }
+}
+
+/**
+ * 结束用这个 profile 起的所有 Chrome。
+ * 只 taskkill 我们 spawn 的 pid 不够：浏览器进程会再派生 crashpad / gpu / network / renderer，
+ * 它们继续握着 profile 锁 —— 下一次启动就变成「秒退、无窗口、无端口文件」（这一版踩过这个坑）。
+ */
+function killProfileProcesses(profile, platformName) {
+  return new Promise((resolve) => {
+    if (platformName !== "win32") { resolve(); return }
+    const escaped = String(profile).replace(/'/g, "''")
+    const script = `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${escaped}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    let child = null
+    try { child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "ignore", windowsHide: true }) } catch { resolve(); return }
+    const done = () => resolve()
+    child.on("error", done)
+    child.on("exit", done)
+    setTimeout(done, 5_000)
+  })
+}
+
+/** 起一个无头浏览器指向持久 profile；返回 {port, profile, stop}，起不来返回 null（stop 已调用）。 */
+async function launchProfileBrowser({ environment = process.env, platformName = process.platform, timeoutMs = 25_000, signal } = {}) {
   const executable = browserCandidates(environment, platformName)[0]
   if (!executable) return null
   const profile = profileDirOf(environment)
-  if (!existsSync(profile)) return null
+  try { mkdirSync(profile, { recursive: true }) } catch {}
   if (signal?.aborted) return null
 
   const portFile = join(profile, "DevToolsActivePort")
@@ -314,41 +367,103 @@ export async function profileSession({ environment = process.env, platformName =
   let spawnError = null
   child.on("error", (error) => { spawnError = error })
 
-  const kill = () => {
+  const budget = Math.max(5_000, Math.min(40_000, timeoutMs))
+  const deadline = Date.now() + budget
+  let port = 0
+  let exitedAt = 0
+  while (Date.now() < deadline) {
+    if (signal?.aborted || spawnError) break
+    // Chrome 启动器会先退出、浏览器进程仍在跑（Windows 上很常见）：不能拿子进程退出当失败。
+    // 只有「退出了且 3 秒内没写出端口文件」才判起不来。
+    if (child.exitCode !== null) {
+      if (!exitedAt) exitedAt = Date.now()
+      if (Date.now() - exitedAt > 3_000 && !existsSync(portFile)) break
+    }
+    if (existsSync(portFile)) {
+      const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
+      if (Number.isFinite(value) && value > 0) { port = value; break }
+    }
+    await sleep(200)
+  }
+
+  const stop = async () => {
+    if (port) {
+      // 优雅关闭：硬杀会让 Chrome 把会话/缓存写坏，派生进程也杀不干净
+      try {
+        const cdp = await openCdp(port, { timeoutMs: 3_000 })
+        await cdp.send("Browser.close")
+        cdp.close()
+      } catch {}
+      await sleep(300)
+    }
     if (platformName === "win32" && child.pid && child.exitCode === null) {
       try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }) } catch {}
     }
     if (child.exitCode === null) { try { child.kill() } catch {} }
+    await killProfileProcesses(profile, platformName)
+    try { rmSync(portFile, { force: true }) } catch {}
   }
 
-  try {
-    const budget = Math.max(5_000, Math.min(40_000, timeoutMs))
-    const deadline = Date.now() + budget
-    let port = 0
-    while (Date.now() < deadline) {
-      if (signal?.aborted || spawnError) return null
-      // 同一个 profile 已有浏览器在跑时 Chrome 会直接退出（SingletonLock）
-      if (child.exitCode !== null) return null
-      if (existsSync(portFile)) {
-        const value = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
-        if (Number.isFinite(value) && value > 0) { port = value; break }
-      }
-      await sleep(200)
-    }
-    if (!port) return null
+  if (!port) { await stop(); return null }
+  return { port, profile, stop }
+}
 
+/**
+ * 用持久 profile 静默读一次当前会话：无头启动，不弹窗、不需要用户扫码。
+ * 返回 {cookie, csrf}；没浏览器 / 起不来 / 读不到 Cookie 一律 null（调用方退回「需要重新登录」）。
+ */
+export async function profileSession({ environment = process.env, platformName = process.platform, timeoutMs = 25_000, signal } = {}) {
+  const launch = await launchProfileBrowser({ environment, platformName, timeoutMs, signal })
+  if (!launch) return null
+  try {
     // 冷启动时首个文档要几秒才把会话建起来：在预算内重试，而不是读一次就放弃
+    const budget = Math.max(5_000, Math.min(40_000, timeoutMs))
     const readDeadline = Date.now() + budget
     while (Date.now() < readDeadline) {
       if (signal?.aborted) return null
       try {
-        const cookies = await readCookies(port, signal)
+        const cookies = await readCookies(launch.port, signal)
         if (cookies?.cookie) return cookies
       } catch {}
       await sleep(700)
     }
     return null
   } finally {
-    kill()
+    await launch.stop()
+  }
+}
+
+/**
+ * 把凭据里的 Cookie 灌回 profile（免登录迁移）：逐条 CDP Network.setCookie。
+ * 返回成功条数；0 表示这一路不通，调用方按「需要重新登录」处理。
+ */
+export async function profileSeed(cookieHeader, { environment = process.env, platformName = process.platform, timeoutMs = 25_000, signal } = {}) {
+  const pairs = []
+  for (const piece of String(cookieHeader ?? "").split(";")) {
+    const text = piece.trim()
+    const eq = text.indexOf("=")
+    if (eq > 0 && eq < text.length - 1) pairs.push([text.slice(0, eq).trim(), text.slice(eq + 1)])
+  }
+  if (pairs.length === 0) return 0
+  const launch = await launchProfileBrowser({ environment, platformName, timeoutMs, signal })
+  if (!launch) return 0
+  try {
+    const cdp = await openCdp(launch.port, { signal, timeoutMs: 10_000 })
+    try {
+      let seeded = 0
+      for (const [name, value] of pairs) {
+        try {
+          const result = await cdp.send("Network.setCookie", { name, value, url: LOGIN_URL, path: "/" })
+          if (result?.success !== false) seeded += 1
+        } catch {}
+      }
+      return seeded
+    } finally {
+      cdp.close()
+    }
+  } catch {
+    return 0
+  } finally {
+    await launch.stop()
   }
 }

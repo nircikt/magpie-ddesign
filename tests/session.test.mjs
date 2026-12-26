@@ -238,3 +238,48 @@ test("DDESIGN_HEAL=0 时运行时凭据不挂 healer（自愈可整体关掉）"
   const withoutHeal = runtimeCredential({ access: "sid=host" }, null, { environment: { ...environment, DDESIGN_HEAL: "0" } })
   assert.equal(withoutHeal.healer, undefined)
 })
+
+test("profile 里没有有效会话时，把宿主凭据灌回去再读一次（老用户免扫码迁移）", async (t) => {
+  const { environment } = withHome(t)
+  let seeded = null
+  let launchCount = 0
+  const launch = async () => {
+    launchCount += 1
+    return launchCount === 1 ? null : { cookie: "sid=seeded", csrf: "csrf" }
+  }
+  const okFetch = async () => jsonResponse({ success: true, data: { userId: "U1", username: "风化的钛杯梦想豆" } })
+  const session = await refreshSession({
+    credentialCookie: "sid=host",
+    launch,
+    seed: async (cookie) => { seeded = cookie; return 1 },
+    fetchImpl: okFetch,
+    environment,
+  })
+  assert.equal(seeded, "sid=host")
+  assert.equal(session.cookie, "sid=seeded")
+  assert.equal(session.userId, "U1")
+  assert.equal(launchCount, 2)
+})
+
+test("灌回 profile 失败就返回 null，不无限重试", async (t) => {
+  const { environment } = withHome(t)
+  let launchCount = 0
+  let seedCount = 0
+  const session = await refreshSession({
+    credentialCookie: "sid=host",
+    launch: async () => { launchCount += 1; return null },
+    seed: async () => { seedCount += 1; return 0 },
+    environment,
+  })
+  assert.equal(session, null)
+  assert.equal(seedCount, 1)
+  assert.equal(launchCount, 2)
+})
+
+test("没有宿主凭据时不往 profile 里灌东西", async (t) => {
+  const { environment } = withHome(t)
+  let seedCount = 0
+  const session = await refreshSession({ launch: async () => null, seed: async () => { seedCount += 1; return 1 }, environment })
+  assert.equal(session, null)
+  assert.equal(seedCount, 0)
+})
